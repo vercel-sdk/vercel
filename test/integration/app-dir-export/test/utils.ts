@@ -28,71 +28,213 @@ export const nextConfig = new File(join(appDir, 'next.config.js'))
 const slugPage = new File(join(appDir, 'app/another/[slug]/page.js'))
 const apiJson = new File(join(appDir, 'app/api/json/route.js'))
 
-export const expectedWhenTrailingSlashTrue = [
-  '404.html',
-  '404/index.html',
-  // Turbopack and plain next.js have different hash output for the file name
-  // Turbopack will output favicon in the _next/static/media folder
-  ...(process.env.IS_TURBOPACK_TEST
-    ? [expect.stringMatching(/_next\/static\/media\/favicon\.[0-9a-f]+\.ico/)]
-    : []),
-  expect.stringMatching(/_next\/static\/media\/test\.[0-9a-f]+\.png/),
-  '_next/static/test-build-id/_buildManifest.js',
-  ...(process.env.IS_TURBOPACK_TEST
-    ? ['_next/static/test-build-id/_clientMiddlewareManifest.json']
-    : []),
-  '_next/static/test-build-id/_ssgManifest.js',
-  '_not-found/index.html',
-  '_not-found/index.txt',
-  'another/first/index.html',
-  'another/first/index.rsc.txt',
-  'another/index.html',
-  'another/index.rsc.txt',
-  'another/second/index.html',
-  'another/second/index.rsc.txt',
-  'api/json',
-  'api/txt',
-  'client/index.html',
-  'client/index.rsc.txt',
-  'favicon.ico',
-  'image-import/index.html',
-  'image-import/index.rsc.txt',
-  'index.html',
-  'index.rsc.txt',
-  'robots.txt',
-]
+export const expectedWhenTrailingSlashTrue = process.env
+  .__NEXT_EXPERIMENTAL_CLIENT_SEGMENT_CACHE
+  ? [
+      '404.html',
+      '404/index.html',
+      '__next.__PAGE__.rsc.txt',
+      '__next._index.rsc.txt',
+      '__next._tree.rsc.txt',
+      // Turbopack and plain next.js have different hash output for the file name
+      // Turbopack will output favicon in the _next/static/media folder
+      ...(process.env.IS_TURBOPACK_TEST
+        ? [
+            expect.stringMatching(
+              /_next\/static\/media\/favicon\.[0-9a-f]+\.ico/
+            ),
+          ]
+        : []),
+      expect.stringMatching(/_next\/static\/media\/test\.[0-9a-f]+\.png/),
+      '_next/static/test-build-id/_buildManifest.js',
+      ...(process.env.IS_TURBOPACK_TEST
+        ? ['_next/static/test-build-id/_clientMiddlewareManifest.json']
+        : []),
+      '_next/static/test-build-id/_ssgManifest.js',
+      '_not-found/__next._index.rsc.txt',
+      '_not-found/__next._not-found.__PAGE__.rsc.txt',
+      '_not-found/__next._not-found.rsc.txt',
+      '_not-found/__next._tree.rsc.txt',
+      '_not-found/index.html',
+      '_not-found/index.rsc.txt',
+      'another/__next._index.rsc.txt',
+      'another/__next._tree.rsc.txt',
+      'another/__next.another.__PAGE__.rsc.txt',
+      'another/__next.another.rsc.txt',
+      'another/first/__next._index.rsc.txt',
+      'another/first/__next._tree.rsc.txt',
+      'another/first/__next.another.$d$slug.__PAGE__.rsc.txt',
+      'another/first/__next.another.$d$slug.rsc.txt',
+      'another/first/__next.another.rsc.txt',
+      'another/first/index.html',
+      'another/first/index.rsc.txt',
+      'another/index.html',
+      'another/index.rsc.txt',
+      'another/second/__next._index.rsc.txt',
+      'another/second/__next._tree.rsc.txt',
+      'another/second/__next.another.$d$slug.__PAGE__.rsc.txt',
+      'another/second/__next.another.$d$slug.rsc.txt',
+      'another/second/__next.another.rsc.txt',
+      'another/second/index.html',
+      'another/second/index.rsc.txt',
+      'api/json',
+      'api/txt',
+      'client/__next._index.rsc.txt',
+      'client/__next._tree.rsc.txt',
+      'client/__next.client.__PAGE__.rsc.txt',
+      'client/__next.client.rsc.txt',
+      'client/index.html',
+      'client/index.rsc.txt',
+      'favicon.ico',
+      'image-import/__next._index.rsc.txt',
+      'image-import/__next._tree.rsc.txt',
+      'image-import/__next.image-import.__PAGE__.rsc.txt',
+      'image-import/__next.image-import.rsc.txt',
+      'image-import/index.html',
+      'image-import/index.rsc.txt',
+      'index.html',
+      'index.rsc.txt',
+      'robots.txt',
+    ]
+  : [
+      '404.html',
+      '404/index.html',
+      // Turbopack and plain next.js have different hash output for the file name
+      // Turbopack will output favicon in the _next/static/media folder
+      ...(process.env.IS_TURBOPACK_TEST
+        ? [
+            expect.stringMatching(
+              /_next\/static\/media\/favicon\.[0-9a-f]+\.ico/
+            ),
+          ]
+        : []),
+      expect.stringMatching(/_next\/static\/media\/test\.[0-9a-f]+\.png/),
+      '_next/static/test-build-id/_buildManifest.js',
+      ...(process.env.IS_TURBOPACK_TEST
+        ? ['_next/static/test-build-id/_clientMiddlewareManifest.json']
+        : []),
+      '_next/static/test-build-id/_ssgManifest.js',
+      '_not-found/index.html',
+      '_not-found/index.rsc.txt',
+      'another/first/index.html',
+      'another/first/index.rsc.txt',
+      'another/index.html',
+      'another/index.rsc.txt',
+      'another/second/index.html',
+      'another/second/index.rsc.txt',
+      'api/json',
+      'api/txt',
+      'client/index.html',
+      'client/index.rsc.txt',
+      'favicon.ico',
+      'image-import/index.html',
+      'image-import/index.rsc.txt',
+      'index.html',
+      'index.rsc.txt',
+      'robots.txt',
+    ]
 
-const expectedWhenTrailingSlashFalse = [
-  '404.html',
-  // Turbopack will output favicon in the _next/static/media folder
-  ...(process.env.IS_TURBOPACK_TEST
-    ? [expect.stringMatching(/_next\/static\/media\/favicon\.[0-9a-f]+\.ico/)]
-    : []),
-  expect.stringMatching(/_next\/static\/media\/test\.[0-9a-f]+\.png/),
-  '_next/static/test-build-id/_buildManifest.js',
-  ...(process.env.IS_TURBOPACK_TEST
-    ? ['_next/static/test-build-id/_clientMiddlewareManifest.json']
-    : []),
-  '_next/static/test-build-id/_ssgManifest.js',
-  '_not-found.html',
-  '_not-found.txt',
-  'another.html',
-  'another.rsc.txt',
-  'another/first.html',
-  'another/first.rsc.txt',
-  'another/second.html',
-  'another/second.rsc.txt',
-  'api/json',
-  'api/txt',
-  'client.html',
-  'client.rsc.txt',
-  'favicon.ico',
-  'image-import.html',
-  'image-import.rsc.txt',
-  'index.html',
-  'index.rsc.txt',
-  'robots.txt',
-]
+const expectedWhenTrailingSlashFalse = process.env
+  .__NEXT_EXPERIMENTAL_CLIENT_SEGMENT_CACHE
+  ? [
+      '404.html',
+      '__next.__PAGE__.rsc.txt',
+      '__next._index.rsc.txt',
+      '__next._tree.rsc.txt',
+      // Turbopack will output favicon in the _next/static/media folder
+      ...(process.env.IS_TURBOPACK_TEST
+        ? [
+            expect.stringMatching(
+              /_next\/static\/media\/favicon\.[0-9a-f]+\.ico/
+            ),
+          ]
+        : []),
+      expect.stringMatching(/_next\/static\/media\/test\.[0-9a-f]+\.png/),
+      '_next/static/test-build-id/_buildManifest.js',
+      ...(process.env.IS_TURBOPACK_TEST
+        ? ['_next/static/test-build-id/_clientMiddlewareManifest.json']
+        : []),
+      '_next/static/test-build-id/_ssgManifest.js',
+      '_not-found.html',
+      '_not-found.rsc.txt',
+      '_not-found/__next._index.rsc.txt',
+      '_not-found/__next._not-found.__PAGE__.rsc.txt',
+      '_not-found/__next._not-found.rsc.txt',
+      '_not-found/__next._tree.rsc.txt',
+      'another.html',
+      'another.rsc.txt',
+      'another/__next._index.rsc.txt',
+      'another/__next._tree.rsc.txt',
+      'another/__next.another.__PAGE__.rsc.txt',
+      'another/__next.another.rsc.txt',
+      'another/first.html',
+      'another/first.rsc.txt',
+      'another/first/__next._index.rsc.txt',
+      'another/first/__next._tree.rsc.txt',
+      'another/first/__next.another.$d$slug.__PAGE__.rsc.txt',
+      'another/first/__next.another.$d$slug.rsc.txt',
+      'another/first/__next.another.rsc.txt',
+      'another/second.html',
+      'another/second.rsc.txt',
+      'another/second/__next._index.rsc.txt',
+      'another/second/__next._tree.rsc.txt',
+      'another/second/__next.another.$d$slug.__PAGE__.rsc.txt',
+      'another/second/__next.another.$d$slug.rsc.txt',
+      'another/second/__next.another.rsc.txt',
+      'api/json',
+      'api/txt',
+      'client.html',
+      'client.rsc.txt',
+      'client/__next._index.rsc.txt',
+      'client/__next._tree.rsc.txt',
+      'client/__next.client.__PAGE__.rsc.txt',
+      'client/__next.client.rsc.txt',
+      'favicon.ico',
+      'image-import.html',
+      'image-import.rsc.txt',
+      'image-import/__next._index.rsc.txt',
+      'image-import/__next._tree.rsc.txt',
+      'image-import/__next.image-import.__PAGE__.rsc.txt',
+      'image-import/__next.image-import.rsc.txt',
+      'index.html',
+      'index.rsc.txt',
+      'robots.txt',
+    ]
+  : [
+      '404.html',
+      // Turbopack will output favicon in the _next/static/media folder
+      ...(process.env.IS_TURBOPACK_TEST
+        ? [
+            expect.stringMatching(
+              /_next\/static\/media\/favicon\.[0-9a-f]+\.ico/
+            ),
+          ]
+        : []),
+      expect.stringMatching(/_next\/static\/media\/test\.[0-9a-f]+\.png/),
+      '_next/static/test-build-id/_buildManifest.js',
+      ...(process.env.IS_TURBOPACK_TEST
+        ? ['_next/static/test-build-id/_clientMiddlewareManifest.json']
+        : []),
+      '_next/static/test-build-id/_ssgManifest.js',
+      '_not-found.html',
+      '_not-found.rsc.txt',
+      'another.html',
+      'another.rsc.txt',
+      'another/first.html',
+      'another/first.rsc.txt',
+      'another/second.html',
+      'another/second.rsc.txt',
+      'api/json',
+      'api/txt',
+      'client.html',
+      'client.rsc.txt',
+      'favicon.ico',
+      'image-import.html',
+      'image-import.rsc.txt',
+      'index.html',
+      'index.rsc.txt',
+      'robots.txt',
+    ]
 
 export async function getFiles(cwd = exportDir) {
   const opts = { cwd, nodir: true }
