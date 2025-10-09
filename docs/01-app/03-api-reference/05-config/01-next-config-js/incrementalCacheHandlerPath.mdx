@@ -21,13 +21,13 @@ export default nextConfig
 ```
 
 ```js filename="next.config.mjs" switcher
-/**
- * @type {import('next').NextConfig}
- */
 import { createRequire } from 'node:module'
 
 const require = createRequire(import.meta.url)
 
+/**
+ * @type {import('next').NextConfig}
+ */
 const nextConfig = {
   cacheHandler: require.resolve('./cache-handler.js'),
   cacheMaxMemorySize: 0, // disable default in-memory caching
