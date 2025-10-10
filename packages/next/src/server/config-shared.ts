@@ -1228,12 +1228,6 @@ export interface NextConfig {
 
   skipMiddlewareUrlNormalize?: boolean
 
-  /**
-   * Skip Next.js internals route `/_next` from middleware.
-   * @default true
-   */
-  skipMiddlewareNextInternalRoutes?: boolean
-
   skipTrailingSlashRedirect?: boolean
 
   modularizeImports?: Record<
@@ -1412,7 +1406,7 @@ export const defaultConfig = Object.freeze({
       max: {
         stale: 60 * 5, // 5 minutes
         revalidate: 60 * 60 * 24 * 30, // 1 month
-        expire: INFINITE_CACHE, // Unbounded.
+        expire: 60 * 60 * 24 * 365, // 1 year
       },
     },
     cacheHandlers: {
@@ -1504,10 +1498,10 @@ export const defaultConfig = Object.freeze({
     browserDebugInfoInTerminal: false,
     lockDistDir: true,
     isolatedDevBuild: true,
+    middlewareClientMaxBodySize: 10_485_760, // 10MB
   },
   htmlLimitedBots: undefined,
   bundlePagesRouterDependencies: false,
-  skipMiddlewareNextInternalRoutes: true,
 } satisfies NextConfig)
 
 export async function normalizeConfig(phase: string, config: any) {
