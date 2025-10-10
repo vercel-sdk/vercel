@@ -357,8 +357,18 @@ impl<T: KeyValueDatabase + Send + Sync + 'static> BackingStorageSealed
 
                             let mut task_type_bytes = Vec::new();
                             for (task_type, task_id) in updates {
+                                serialize_task_type(
+                                    &task_type,
+                                    &mut task_type_bytes,
+                                    Some(task_id),
+                                )?;
                                 let task_id: u32 = *task_id;
-                                serialize_task_type(&task_type, &mut task_type_bytes, task_id)?;
+                                if task_type.get_name().contains("with_modules") {
+                                    println!(
+                                        "Stored task type: {task_type:?} => {task_id} \
+                                         ({task_type_bytes:?})"
+                                    );
+                                }
 
                                 batch
                                     .put(
@@ -441,8 +451,8 @@ impl<T: KeyValueDatabase + Send + Sync + 'static> BackingStorageSealed
                     .entered();
                     let mut task_type_bytes = Vec::new();
                     for (task_type, task_id) in task_cache_updates.into_iter().flatten() {
+                        serialize_task_type(&task_type, &mut task_type_bytes, Some(task_id))?;
                         let task_id = *task_id;
-                        serialize_task_type(&task_type, &mut task_type_bytes, task_id)?;
 
                         batch
                             .put(
@@ -499,12 +509,28 @@ impl<T: KeyValueDatabase + Send + Sync + 'static> BackingStorageSealed
             tx: &D::ReadTransaction<'_>,
             task_type: &CachedTaskType,
         ) -> Result<Option<TaskId>> {
-            let task_type = POT_CONFIG.serialize(task_type)?;
-            let Some(bytes) = database.get(tx, KeySpace::ForwardTaskCache, &task_type)? else {
+            let span = tracing::trace_span!(
+                "forward_lookup_task_cache",
+                task_type = debug(task_type),
+                success = tracing::field::Empty
+            )
+            .entered();
+            let mut task_type_bytes = Vec::new();
+            serialize_task_type(&task_type, &mut task_type_bytes, None)?;
+            let result = database.get(tx, KeySpace::ForwardTaskCache, &task_type_bytes)?;
+            let Some(bytes) = result else {
+                if task_type.get_name().contains("with_modules") {
+                    println!("Restored task type: {task_type:?} => None ({task_type_bytes:?})");
+                }
+                span.record("success", false);
                 return Ok(None);
             };
             let bytes = bytes.borrow().try_into()?;
             let id = TaskId::try_from(u32::from_le_bytes(bytes)).unwrap();
+            if task_type.get_name().contains("with_modules") {
+                println!("Restored task type: {task_type:?} => {id} ({task_type_bytes:?})");
+            }
+            span.record("success", *id);
             Ok(Some(id))
         }
         if inner.database.is_empty() {
@@ -645,23 +671,43 @@ where
     Ok(())
 }
 
+#[inline(never)]
 fn serialize_task_type(
-    task_type: &Arc<CachedTaskType>,
+    task_type: &CachedTaskType,
     mut task_type_bytes: &mut Vec<u8>,
-    task_id: u32,
+    task_id: Option<TaskId>,
 ) -> Result<()> {
     task_type_bytes.clear();
     POT_CONFIG
-        .serialize_into(&**task_type, &mut task_type_bytes)
-        .with_context(|| anyhow!("Unable to serialize task {task_id} cache key {task_type:?}"))?;
-    #[cfg(feature = "verify_serialization")]
+        .serialize_into(&*task_type, &mut task_type_bytes)
+        .with_context(|| {
+            if let Some(task_id) = task_id {
+                anyhow!("Unable to serialize task {task_id} cache key {task_type:?}")
+            } else {
+                anyhow!("Unable to serialize task cache key {task_type:?}")
+            }
+        })?;
+    #[cfg(feature = "verify_serialization3")]
     {
         let deserialize: Result<CachedTaskType, _> = serde_path_to_error::deserialize(
             &mut pot_de_symbol_list().deserializer_for_slice(&*task_type_bytes)?,
         );
-        if let Err(err) = deserialize {
-            println!("Task type would not be deserializable {task_id}: {err:?}\n{task_type:#?}");
-            panic!("Task type would not be deserializable {task_id}: {err:?}");
+        match deserialize {
+            Ok(value) => {
+                if value != *task_type {
+                    println!(
+                        "Task type would not round-trip {task_id:?}:\nOriginal: \
+                         {task_type:#?}\nRound-tripped: {value:#?}"
+                    );
+                    panic!("Task type would not round-trip {task_id:?}");
+                }
+            }
+            Err(err) => {
+                println!(
+                    "Task type would not be deserializable {task_id:?}: {err:?}\n{task_type:#?}"
+                );
+                panic!("Task type would not be deserializable {task_id:?}: {err:?}");
+            }
         }
     }
     Ok(())
@@ -725,7 +771,7 @@ where
 
 fn serialize(task: TaskId, data: &Vec<CachedDataItem>) -> Result<SmallVec<[u8; 16]>> {
     Ok(match pot_serialize_small_vec(data) {
-        #[cfg(not(feature = "verify_serialization"))]
+        #[cfg(not(feature = "verify_serialization2"))]
         Ok(value) => value,
         _ => {
             let mut error = Ok(());
@@ -736,7 +782,7 @@ fn serialize(task: TaskId, data: &Vec<CachedDataItem>) -> Result<SmallVec<[u8; 1
                 let mut serializer = symbol_map.serializer_for(&mut buf).unwrap();
                 if let Err(err) = serde_path_to_error::serialize(&item, &mut serializer) {
                     if item.is_optional() {
-                        #[cfg(feature = "verify_serialization")]
+                        #[cfg(feature = "verify_serialization1")]
                         println!("Skipping non-serializable optional item for {task}: {item:?}");
                     } else {
                         error = Err(err).context({
@@ -745,7 +791,7 @@ fn serialize(task: TaskId, data: &Vec<CachedDataItem>) -> Result<SmallVec<[u8; 1
                     }
                     false
                 } else {
-                    #[cfg(feature = "verify_serialization")]
+                    #[cfg(feature = "verify_serialization1")]
                     {
                         let deserialize: Result<CachedDataItem, _> =
                             serde_path_to_error::deserialize(
