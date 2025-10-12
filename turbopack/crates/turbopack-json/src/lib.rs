@@ -13,7 +13,7 @@ use std::fmt::Write;
 
 use anyhow::{Error, Result, bail};
 use turbo_rcstr::rcstr;
-use turbo_tasks::{ResolvedVc, ValueToString, Vc};
+use turbo_tasks::{ResolvedVc, Vc};
 use turbo_tasks_fs::{FileContent, FileJsonContent, glob::Glob};
 use turbopack_core::{
     asset::{Asset, AssetContent},
@@ -48,8 +48,10 @@ impl JsonModuleAsset {
 #[turbo_tasks::value_impl]
 impl Module for JsonModuleAsset {
     #[turbo_tasks::function]
-    fn ident(&self) -> Vc<AssetIdent> {
-        self.source.ident().with_modifier(rcstr!("json"))
+    async fn ident(&self) -> Result<Vc<AssetIdent>> {
+        let mut ident = self.source.ident().owned().await?;
+        ident.add_modifier(rcstr!("json"));
+        Ok(ident.cell())
     }
 }
 
@@ -151,7 +153,7 @@ impl EcmascriptChunkItem for JsonChunkItem {
                     // `uri_from_file`) need to handle percent encoding correctly first.
                     //
                     // See turbopack/crates/turbopack-core/src/source_map/utils.rs as well
-                    "sources": [format!("turbopack:///{}", self.module.ident().path().to_string().await?)],
+                    "sources": [format!("turbopack:///{}", self.module.ident().path().await?.value_to_string().await?)],
                     "sourcesContent": [&data_str],
                     "names": [],
                     // Maps 0:0 in the output code to 0:0 in the `source_code`. Sufficient for
@@ -184,7 +186,7 @@ impl EcmascriptChunkItem for JsonChunkItem {
             FileJsonContent::NotFound => {
                 bail!(
                     "JSON file not found: {}",
-                    self.module.ident().to_string().await?
+                    self.module.ident().await?.value_to_string().await?
                 );
             }
         }

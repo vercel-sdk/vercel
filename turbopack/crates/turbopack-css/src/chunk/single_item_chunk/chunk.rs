@@ -60,7 +60,7 @@ impl SingleItemCssChunk {
             &*this.chunking_context.minify_type().await?,
             MinifyType::NoMinify
         ) {
-            let id = this.item.asset_ident().to_string().await?;
+            let id = this.item.asset_ident().await?.value_to_string().await?;
             writeln!(code, "/* {id} */")?;
         }
         let content = this.item.content().await?;
@@ -74,9 +74,10 @@ impl SingleItemCssChunk {
     }
 
     #[turbo_tasks::function]
-    pub(super) fn ident_for_path(&self) -> Result<Vc<AssetIdent>> {
-        let item = self.item.asset_ident();
-        Ok(item.with_modifier(rcstr!("single item css chunk")))
+    pub(super) async fn ident_for_path(&self) -> Result<Vc<AssetIdent>> {
+        let mut item = self.item.asset_ident().owned().await?;
+        item.add_modifier(rcstr!("single item css chunk"));
+        Ok(item.cell())
     }
 }
 
@@ -85,9 +86,7 @@ impl Chunk for SingleItemCssChunk {
     #[turbo_tasks::function]
     async fn ident(self: Vc<Self>) -> Result<Vc<AssetIdent>> {
         let self_as_output_asset: Vc<Box<dyn OutputAsset>> = Vc::upcast(self);
-        Ok(AssetIdent::from_path(
-            self_as_output_asset.path().owned().await?,
-        ))
+        Ok(AssetIdent::from_path(self_as_output_asset.path().owned().await?).cell())
     }
 
     #[turbo_tasks::function]
@@ -102,7 +101,7 @@ impl OutputAsset for SingleItemCssChunk {
     async fn path(self: Vc<Self>) -> Result<Vc<FileSystemPath>> {
         Ok(self.await?.chunking_context.chunk_path(
             Some(Vc::upcast(self)),
-            self.ident_for_path(),
+            self.ident_for_path().await?,
             None,
             rcstr!(".single.css"),
         ))
@@ -179,7 +178,7 @@ impl Introspectable for SingleItemCssChunk {
         write!(
             details,
             "Chunk item: {}",
-            this.item.asset_ident().to_string().await?
+            this.item.asset_ident().await?.value_to_string().await?
         )?;
         Ok(Vc::cell(details.into()))
     }

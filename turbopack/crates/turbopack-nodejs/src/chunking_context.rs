@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, bail};
 use tracing::Instrument;
 use turbo_rcstr::{RcStr, rcstr};
-use turbo_tasks::{ResolvedVc, TaskInput, TryJoinIterExt, Upcast, ValueToString, Vc};
+use turbo_tasks::{ReadRef, ResolvedVc, TaskInput, TryJoinIterExt, Upcast, Vc};
 use turbo_tasks_fs::FileSystemPath;
 use turbopack_core::{
     asset::Asset,
@@ -11,7 +11,7 @@ use turbopack_core::{
         ModuleId, SourceMapsType,
         availability_info::AvailabilityInfo,
         chunk_group::{MakeChunkGroupResult, make_chunk_group},
-        module_id_strategies::{DevModuleIdStrategy, ModuleIdStrategy},
+        module_id_strategies::ModuleIdStrategy,
     },
     environment::Environment,
     ident::AssetIdent,
@@ -89,10 +89,7 @@ impl NodeJsChunkingContextBuilder {
         self
     }
 
-    pub fn module_id_strategy(
-        mut self,
-        module_id_strategy: ResolvedVc<Box<dyn ModuleIdStrategy>>,
-    ) -> Self {
+    pub fn module_id_strategy(mut self, module_id_strategy: ResolvedVc<ModuleIdStrategy>) -> Self {
         self.chunking_context.module_id_strategy = module_id_strategy;
         self
     }
@@ -158,7 +155,7 @@ pub struct NodeJsChunkingContext {
     /// Whether to use manifest chunks for lazy compilation
     manifest_chunks: bool,
     /// The strategy to use for generating module ids
-    module_id_strategy: ResolvedVc<Box<dyn ModuleIdStrategy>>,
+    module_id_strategy: ResolvedVc<ModuleIdStrategy>,
     /// The module export usage info, if available.
     export_usage: Option<ResolvedVc<ExportUsageInfo>>,
     /// Whether to use file:// uris for source map sources
@@ -199,7 +196,7 @@ impl NodeJsChunkingContext {
                 source_maps_type: SourceMapsType::Full,
                 manifest_chunks: false,
                 should_use_file_source_map_uris: false,
-                module_id_strategy: ResolvedVc::upcast(DevModuleIdStrategy::new_resolved()),
+                module_id_strategy: ModuleIdStrategy::Named.resolved_cell(),
                 export_usage: None,
                 chunking_configs: Default::default(),
                 debug_ids: false,
@@ -323,14 +320,13 @@ impl ChunkingContext for NodeJsChunkingContext {
     async fn chunk_path(
         &self,
         _asset: Option<Vc<Box<dyn Asset>>>,
-        ident: Vc<AssetIdent>,
+        ident: ReadRef<AssetIdent>,
         prefix: Option<RcStr>,
         extension: RcStr,
     ) -> Result<Vc<FileSystemPath>> {
         let root_path = self.chunk_root_path.clone();
         let name = ident
-            .output_name(self.root_path.clone(), prefix, extension)
-            .owned()
+            .output_name(&self.root_path, prefix, extension)
             .await?;
         Ok(root_path.join(&name)?.cell())
     }
@@ -365,9 +361,9 @@ impl ChunkingContext for NodeJsChunkingContext {
     async fn asset_path(
         &self,
         content_hash: RcStr,
-        original_asset_ident: Vc<AssetIdent>,
+        original_asset_ident: ReadRef<AssetIdent>,
     ) -> Result<Vc<FileSystemPath>> {
-        let source_path = original_asset_ident.path().await?;
+        let source_path = &original_asset_ident.path;
         let basename = source_path.file_name();
         let asset_path = match source_path.extension_ref() {
             Some(ext) => format!(
@@ -386,12 +382,12 @@ impl ChunkingContext for NodeJsChunkingContext {
     #[turbo_tasks::function]
     async fn chunk_group(
         self: ResolvedVc<Self>,
-        ident: Vc<AssetIdent>,
+        ident: ReadRef<AssetIdent>,
         chunk_group: ChunkGroup,
         module_graph: Vc<ModuleGraph>,
         availability_info: AvailabilityInfo,
     ) -> Result<Vc<ChunkGroupResult>> {
-        let span = tracing::info_span!("chunking", name = display(ident.to_string().await?));
+        let span = tracing::info_span!("chunking", name = display(ident.value_to_string().await?));
         async move {
             let modules = chunk_group.entries();
             let MakeChunkGroupResult {
@@ -498,7 +494,7 @@ impl ChunkingContext for NodeJsChunkingContext {
     #[turbo_tasks::function]
     fn evaluated_chunk_group(
         self: Vc<Self>,
-        _ident: Vc<AssetIdent>,
+        _ident: ReadRef<AssetIdent>,
         _chunk_group: ChunkGroup,
         _module_graph: Vc<ModuleGraph>,
         _availability_info: AvailabilityInfo,
@@ -507,8 +503,8 @@ impl ChunkingContext for NodeJsChunkingContext {
     }
 
     #[turbo_tasks::function]
-    fn chunk_item_id_from_ident(&self, ident: Vc<AssetIdent>) -> Vc<ModuleId> {
-        self.module_id_strategy.get_module_id(ident)
+    fn module_id_strategy(&self) -> Vc<ModuleIdStrategy> {
+        *self.module_id_strategy
     }
 
     #[turbo_tasks::function]
@@ -534,14 +530,15 @@ impl ChunkingContext for NodeJsChunkingContext {
 
     #[turbo_tasks::function]
     async fn async_loader_chunk_item_id(
-        self: Vc<Self>,
+        &self,
         module: Vc<Box<dyn ChunkableModule>>,
     ) -> Result<Vc<ModuleId>> {
-        Ok(if self.await?.manifest_chunks {
-            self.chunk_item_id_from_ident(ManifestLoaderChunkItem::asset_ident_for(module))
+        let ident = if self.manifest_chunks {
+            ManifestLoaderChunkItem::asset_ident_for(module)
         } else {
-            self.chunk_item_id_from_ident(AsyncLoaderModule::asset_ident_for(module))
-        })
+            AsyncLoaderModule::asset_ident_for(module)
+        };
+        Ok(self.module_id_strategy.get_module_id(ident.await?))
     }
 
     #[turbo_tasks::function]

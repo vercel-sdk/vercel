@@ -55,7 +55,7 @@ impl AsyncLoaderChunkItem {
             }
         }
         Ok(self.chunking_context.chunk_group_assets(
-            module.inner.ident(),
+            module.inner.ident().await?,
             ChunkGroup::Async(ResolvedVc::upcast(module.inner)),
             *self.module_graph,
             module.availability_info,
@@ -159,9 +159,9 @@ impl ChunkItem for AsyncLoaderChunkItem {
 
     #[turbo_tasks::function]
     async fn content_ident(self: Vc<Self>) -> Result<Vc<AssetIdent>> {
-        let ident = self.module().ident();
-
-        Ok(ident.with_modifier(self.chunks_data().hash().await?.to_string().into()))
+        let mut ident = self.module().ident().owned().await?;
+        ident.add_modifier(self.chunks_data().hash().await?.to_string().into());
+        Ok(ident.cell())
     }
 
     #[turbo_tasks::function]

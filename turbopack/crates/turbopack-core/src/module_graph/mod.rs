@@ -17,8 +17,7 @@ use serde::{Deserialize, Serialize};
 use tracing::{Instrument, Level, Span};
 use turbo_rcstr::RcStr;
 use turbo_tasks::{
-    CollectiblesSource, FxIndexMap, NonLocalValue, ReadRef, ResolvedVc, TryJoinIterExt,
-    ValueToString, Vc,
+    CollectiblesSource, FxIndexMap, NonLocalValue, ReadRef, ResolvedVc, TryJoinIterExt, Vc,
     debug::ValueDebugFormat,
     graph::{AdjacencyMap, GraphTraversal, Visit, VisitControlFlow},
     trace::TraceRawVcs,
@@ -360,7 +359,7 @@ impl SingleModuleGraph {
                 let mut duplicates = Vec::new();
                 let mut set = FxHashSet::default();
                 for &module in modules.keys() {
-                    let ident = module.ident().to_string().await?;
+                    let ident = module.ident().await?.value_to_string().owned().await?;
                     if !set.insert(ident.clone()) {
                         duplicates.push(ident)
                     }
@@ -835,14 +834,12 @@ impl SingleModuleGraph {
         }
 
         {
-            let modules =
-                self.modules
-                    .iter()
-                    .map(|(module, &index)| async move {
-                        Ok((module.ident().path().owned().await?, index))
-                    })
-                    .try_join()
-                    .await?;
+            let modules = self
+                .modules
+                .iter()
+                .map(|(module, &index)| async move { Ok((module.ident().path().await?, index)) })
+                .try_join()
+                .await?;
             // Reverse the graph so we can find paths to roots
             let reversed_graph = Reversed(&self.graph.0);
             for (path, module_idx) in modules {
@@ -935,7 +932,7 @@ impl ModuleGraphImportTracer {
             .await?
             .modules
             .iter()
-            .map(|(&module, _)| async move { Ok((module.ident().path().owned().await?, module)) })
+            .map(|(&module, _)| async move { Ok((module.ident().path().await?, module)) })
             .try_join()
             .await?;
         let mut map: FxHashMap<FileSystemPath, Vec<ResolvedVc<Box<dyn Module>>>> =
@@ -1230,7 +1227,7 @@ impl ModuleGraphRef {
             .graphs
             .iter()
             .flat_map(|g| g.iter_nodes())
-            .map(async |n| Ok((n.module, n.module.ident().to_string().await?)))
+            .map(async |n| Ok((n.module, n.module.ident().await?.value_to_string().await?)))
             .try_join()
             .await?
             .into_iter()
@@ -1807,7 +1804,9 @@ impl Visit<(SingleModuleGraphBuilderNode, ExportUsage)> for SingleModuleGraphBui
                     let refs = match refs_cell.await {
                         Ok(refs) => refs,
                         Err(e) => {
-                            return Err(e.context(module.ident().to_string().await?));
+                            return Err(
+                                e.context(module.ident().await?.value_to_string().owned().await?)
+                            );
                         }
                     };
 
@@ -2124,7 +2123,7 @@ pub mod tests {
     impl Module for MockModule {
         #[turbo_tasks::function]
         fn ident(&self) -> Vc<AssetIdent> {
-            AssetIdent::from_path(self.path.clone())
+            AssetIdent::from_path(self.path.clone()).cell()
         }
 
         #[turbo_tasks::function]

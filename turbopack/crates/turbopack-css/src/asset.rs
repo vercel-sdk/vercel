@@ -1,6 +1,6 @@
 use anyhow::Result;
 use turbo_rcstr::rcstr;
-use turbo_tasks::{IntoTraitRef, ResolvedVc, TryJoinIterExt, ValueToString, Vc};
+use turbo_tasks::{IntoTraitRef, ResolvedVc, TryJoinIterExt, Vc};
 use turbo_tasks_fs::FileSystemPath;
 use turbopack_core::{
     asset::{Asset, AssetContent},
@@ -126,15 +126,13 @@ impl ProcessCss for CssModuleAsset {
 impl Module for CssModuleAsset {
     #[turbo_tasks::function]
     async fn ident(&self) -> Result<Vc<AssetIdent>> {
-        let mut ident = self
-            .source
-            .ident()
-            .with_modifier(rcstr!("css"))
-            .with_layer(self.asset_context.into_trait_ref().await?.layer());
+        let mut ident = self.source.ident().owned().await?;
+        ident.add_modifier(rcstr!("css"));
+        ident.layer = Some(self.asset_context.into_trait_ref().await?.layer());
         if let Some(import_context) = self.import_context {
-            ident = ident.with_modifier(import_context.modifier().owned().await?)
+            ident.add_modifier(import_context.modifier().owned().await?)
         }
-        Ok(ident)
+        Ok(ident.cell())
     }
 
     #[turbo_tasks::function]
@@ -191,8 +189,8 @@ impl CssChunkPlaceable for CssModuleAsset {}
 #[turbo_tasks::value_impl]
 impl ResolveOrigin for CssModuleAsset {
     #[turbo_tasks::function]
-    fn origin_path(&self) -> Vc<FileSystemPath> {
-        self.source.ident().path()
+    async fn origin_path(&self) -> Result<Vc<FileSystemPath>> {
+        Ok(self.source.ident().path().await?.cell())
     }
 
     #[turbo_tasks::function]
@@ -344,7 +342,7 @@ impl CssChunkItem for CssModuleChunkItem {
             Ok(CssChunkItemContent {
                 inner_code: format!(
                     "/* unparsable {} */",
-                    self.module.ident().to_string().await?
+                    self.module.ident().await?.value_to_string().await?
                 )
                 .into(),
                 imports: vec![],

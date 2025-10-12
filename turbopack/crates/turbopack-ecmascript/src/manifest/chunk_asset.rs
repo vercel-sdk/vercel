@@ -55,13 +55,13 @@ impl ManifestAsyncModule {
     }
 
     #[turbo_tasks::function]
-    pub(super) fn chunk_group(&self) -> Vc<OutputAssetsWithReferenced> {
-        self.chunking_context.chunk_group_assets(
-            self.inner.ident(),
+    pub(super) async fn chunk_group(&self) -> Result<Vc<OutputAssetsWithReferenced>> {
+        Ok(self.chunking_context.chunk_group_assets(
+            self.inner.ident().await?,
             ChunkGroup::Async(ResolvedVc::upcast(self.inner)),
             *self.module_graph,
             self.availability_info,
-        )
+        ))
     }
 
     #[turbo_tasks::function]
@@ -88,7 +88,7 @@ impl ManifestAsyncModule {
             }
         }
         Ok(this.chunking_context.chunk_group_assets(
-            self.ident(),
+            self.ident().await?,
             ChunkGroup::Async(ResolvedVc::upcast(self)),
             *this.module_graph,
             this.availability_info,
@@ -102,11 +102,11 @@ impl ManifestAsyncModule {
 
     #[turbo_tasks::function]
     pub async fn content_ident(&self) -> Result<Vc<AssetIdent>> {
-        let mut ident = self.inner.ident();
+        let mut ident = self.inner.ident().owned().await?;
         if let Some(available_modules) = self.availability_info.available_modules() {
-            ident = ident.with_modifier(available_modules.hash().await?.to_string().into());
+            ident.add_modifier(available_modules.hash().await?.to_string().into());
         }
-        Ok(ident)
+        Ok(ident.cell())
     }
 }
 
@@ -117,10 +117,10 @@ fn manifest_chunk_reference_description() -> RcStr {
 #[turbo_tasks::value_impl]
 impl Module for ManifestAsyncModule {
     #[turbo_tasks::function]
-    fn ident(&self) -> Vc<AssetIdent> {
-        self.inner
-            .ident()
-            .with_modifier(manifest_chunk_reference_description())
+    async fn ident(&self) -> Result<Vc<AssetIdent>> {
+        let mut ident = self.inner.ident().owned().await?;
+        ident.add_modifier(manifest_chunk_reference_description());
+        Ok(ident.cell())
     }
 
     #[turbo_tasks::function]

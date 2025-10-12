@@ -48,15 +48,13 @@ use turbopack_core::{
     PROJECT_FILESYSTEM_NAME,
     changed::content_changed,
     chunk::{
-        ChunkingContext, EvaluatableAssets, SourceMapsType,
-        module_id_strategies::{DevModuleIdStrategy, ModuleIdStrategy},
+        ChunkingContext, EvaluatableAssets, SourceMapsType, module_id_strategies::ModuleIdStrategy,
     },
     compile_time_info::CompileTimeInfo,
     context::AssetContext,
     diagnostics::DiagnosticExt,
     environment::NodeJsVersion,
     file_source::FileSource,
-    ident::Layer,
     issue::{
         CollectibleIssuesExt, Issue, IssueExt, IssueSeverity, IssueStage, OptionStyledString,
         StyledString,
@@ -67,6 +65,7 @@ use turbopack_core::{
         chunk_group_info::ChunkGroupEntry,
         export_usage::{OptionExportUsageInfo, compute_export_usage_info},
     },
+    new_layer,
     output::{OutputAsset, OutputAssets},
     resolve::{FindContextFileResult, find_context_file},
     source_map::OptionStringifiedSourceMap,
@@ -536,6 +535,15 @@ impl ProjectContainer {
         }
     }
 }
+
+new_layer!(MIDDLEWARE_LAYER, "middleware", "Middleware");
+new_layer!(MIDDLEWARE_EDGE_LAYER, "middleware-edge", "Edge Middleware");
+new_layer!(INSTRUMENTATION_LAYER, "instrumentation", "Instrumentation");
+new_layer!(
+    INSTRUMENTATION_EDGE_LAYER,
+    "instrumentation-edge",
+    "Edge Instrumentation"
+);
 
 #[turbo_tasks::value]
 pub struct Project {
@@ -1357,10 +1365,7 @@ impl Project {
                 self.execution_context(),
                 None, // root params can't be used in middleware
             ),
-            Layer::new_with_user_friendly_name(
-                rcstr!("middleware-edge"),
-                rcstr!("Edge Middleware"),
-            ),
+            *MIDDLEWARE_EDGE_LAYER,
         )))
     }
 
@@ -1419,7 +1424,7 @@ impl Project {
                 self.execution_context(),
                 None, // root params can't be used in middleware
             ),
-            Layer::new_with_user_friendly_name(rcstr!("middleware"), rcstr!("Middleware")),
+            *MIDDLEWARE_LAYER,
         )))
     }
 
@@ -1536,10 +1541,7 @@ impl Project {
                 self.execution_context(),
                 None, // root params can't be used in instrumentation
             ),
-            Layer::new_with_user_friendly_name(
-                rcstr!("instrumentation"),
-                rcstr!("Instrumentation"),
-            ),
+            *INSTRUMENTATION_LAYER,
         )))
     }
 
@@ -1599,10 +1601,7 @@ impl Project {
                 self.execution_context(),
                 None, // root params can't be used in instrumentation
             ),
-            Layer::new_with_user_friendly_name(
-                rcstr!("instrumentation-edge"),
-                rcstr!("Edge Instrumentation"),
-            ),
+            *INSTRUMENTATION_EDGE_LAYER,
         )))
     }
 
@@ -1799,15 +1798,13 @@ impl Project {
 
     /// Gets the module id strategy for the project.
     #[turbo_tasks::function]
-    pub async fn module_ids(self: Vc<Self>) -> Result<Vc<Box<dyn ModuleIdStrategy>>> {
+    pub async fn module_ids(self: Vc<Self>) -> Result<Vc<ModuleIdStrategy>> {
         let module_id_strategy = *self.next_config().module_ids(self.next_mode()).await?;
         match module_id_strategy {
-            ModuleIdStrategyConfig::Named => Ok(Vc::upcast(DevModuleIdStrategy::new())),
+            ModuleIdStrategyConfig::Named => Ok(ModuleIdStrategy::Named.cell()),
             ModuleIdStrategyConfig::Deterministic => {
                 let module_graphs = self.whole_app_module_graphs().await?;
-                Ok(Vc::upcast(get_global_module_id_strategy(
-                    *module_graphs.full,
-                )))
+                Ok(get_global_module_id_strategy(*module_graphs.full))
             }
         }
     }

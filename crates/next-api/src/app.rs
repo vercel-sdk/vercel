@@ -39,8 +39,7 @@ use serde::{Deserialize, Serialize};
 use tracing::Instrument;
 use turbo_rcstr::{RcStr, rcstr};
 use turbo_tasks::{
-    Completion, NonLocalValue, ResolvedVc, TryJoinIterExt, ValueToString, Vc, fxindexset,
-    trace::TraceRawVcs,
+    Completion, NonLocalValue, ResolvedVc, TryJoinIterExt, Vc, fxindexset, trace::TraceRawVcs,
 };
 use turbo_tasks_env::{CustomProcessEnv, ProcessEnv};
 use turbo_tasks_fs::{File, FileContent, FileSystemPath};
@@ -57,12 +56,13 @@ use turbopack_core::{
         availability_info::AvailabilityInfo,
     },
     file_source::FileSource,
-    ident::{AssetIdent, Layer},
+    ident::AssetIdent,
     module::Module,
     module_graph::{
         GraphEntries, ModuleGraph, SingleModuleGraph, VisitedModules,
         chunk_group_info::{ChunkGroup, ChunkGroupEntry},
     },
+    new_layer,
     output::{OutputAsset, OutputAssets, OutputAssetsWithReferenced},
     raw_output::RawOutput,
     reference_type::{CommonJsReferenceSubType, CssReferenceSubType, ReferenceType},
@@ -103,6 +103,21 @@ impl AppProject {
         rcstr!("next-ecmascript-client-reference")
     }
 }
+
+new_layer!(APP_RSC_LAYER, "app-rsc", "Server Component");
+new_layer!(APP_EDGE_RSC_LAYER, "app-edge-rsc", "Edge Server Component");
+new_layer!(APP_ROUTE_LAYER, "app-route", "App Route");
+new_layer!(APP_EDGE_ROUTE_LAYER, "app-edge-route", "Edge App Route");
+new_layer!(APP_CLIENT_LAYER, "app-client", "Client Component Browser");
+new_layer!(APP_SSR_LAYER, "app-ssr", "Client Component SSR");
+new_layer!(
+    APP_EDGE_SSR_LAYER,
+    "app-edge-ssr",
+    "Client Component SSR - Edge"
+);
+
+new_layer!(APP_SHARED_LAYER, "app-shared");
+new_layer!(APP_EDGE_SHARED_LAYER, "app-edge-shared");
 
 #[turbo_tasks::value_impl]
 impl AppProject {
@@ -421,7 +436,7 @@ impl AppProject {
             self.project().server_compile_time_info(),
             self.rsc_module_options_context(),
             self.rsc_resolve_options_context(),
-            Layer::new_with_user_friendly_name(rcstr!("app-rsc"), rcstr!("Server Component")),
+            *APP_RSC_LAYER,
         ))
     }
 
@@ -436,10 +451,7 @@ impl AppProject {
             self.project().edge_compile_time_info(),
             self.edge_rsc_module_options_context(),
             self.edge_rsc_resolve_options_context(),
-            Layer::new_with_user_friendly_name(
-                rcstr!("app-edge-rsc"),
-                rcstr!("Edge Server Component"),
-            ),
+            *APP_EDGE_RSC_LAYER,
         ))
     }
 
@@ -490,7 +502,7 @@ impl AppProject {
             self.project().server_compile_time_info(),
             self.route_module_options_context(),
             self.route_resolve_options_context(),
-            Layer::new_with_user_friendly_name(rcstr!("app-route"), rcstr!("App Route")),
+            *APP_ROUTE_LAYER,
         ))
     }
 
@@ -540,7 +552,7 @@ impl AppProject {
             self.project().edge_compile_time_info(),
             self.edge_route_module_options_context(),
             self.edge_route_resolve_options_context(),
-            Layer::new_with_user_friendly_name(rcstr!("app-edge-route"), rcstr!("Edge App Route")),
+            *APP_EDGE_ROUTE_LAYER,
         ))
     }
 
@@ -567,10 +579,7 @@ impl AppProject {
             self.project().client_compile_time_info(),
             self.client_module_options_context(),
             self.client_resolve_options_context(),
-            Layer::new_with_user_friendly_name(
-                rcstr!("app-client"),
-                rcstr!("Client Component Browser"),
-            ),
+            *APP_CLIENT_LAYER,
         ))
     }
 
@@ -671,7 +680,7 @@ impl AppProject {
             self.project().server_compile_time_info(),
             self.ssr_module_options_context(),
             self.ssr_resolve_options_context(),
-            Layer::new_with_user_friendly_name(rcstr!("app-ssr"), rcstr!("Client Component SSR")),
+            *APP_SSR_LAYER,
         ))
     }
 
@@ -691,7 +700,7 @@ impl AppProject {
             self.project().server_compile_time_info(),
             self.ssr_module_options_context(),
             self.ssr_resolve_options_context(),
-            Layer::new(rcstr!("app-shared")),
+            *APP_SHARED_LAYER,
         ))
     }
 
@@ -743,10 +752,7 @@ impl AppProject {
             self.project().edge_compile_time_info(),
             self.edge_ssr_module_options_context(),
             self.edge_ssr_resolve_options_context(),
-            Layer::new_with_user_friendly_name(
-                rcstr!("app-edge-ssr"),
-                rcstr!("Client Component SSR - Edge"),
-            ),
+            *APP_EDGE_SSR_LAYER,
         ))
     }
 
@@ -766,7 +772,7 @@ impl AppProject {
             self.project().edge_compile_time_info(),
             self.edge_ssr_module_options_context(),
             self.edge_ssr_resolve_options_context(),
-            Layer::new(rcstr!("app-edge-shared")),
+            *APP_EDGE_SHARED_LAYER,
         ))
     }
 
@@ -1231,8 +1237,7 @@ impl AppEndpoint {
         // We only need the client runtime entries for pages not for Route Handlers
         let (availability_info, client_shared_chunks) = if is_app_page {
             let client_shared_chunk_group = get_app_client_shared_chunk_group(
-                AssetIdent::from_path(project.project_path().owned().await?)
-                    .with_modifier(rcstr!("client-shared-chunks")),
+                client_shared_chunks_ident(project).await?,
                 this.app_project.client_runtime_entries(),
                 *module_graphs.full,
                 *client_chunking_context,
@@ -1324,7 +1329,7 @@ impl AppEndpoint {
         let polyfill_output_path = client_chunking_context
             .chunk_path(
                 Some(Vc::upcast(polyfill_source)),
-                polyfill_source.ident(),
+                polyfill_source.ident().await?,
                 None,
                 rcstr!(".js"),
             )
@@ -1736,7 +1741,7 @@ impl AppEndpoint {
                     availability_info,
                 } = *chunking_context
                     .chunk_group(
-                        server_action_manifest_loader.ident(),
+                        server_action_manifest_loader.ident().await?,
                         ChunkGroup::Entry(
                             [ResolvedVc::upcast(server_action_manifest_loader)]
                                 .into_iter()
@@ -1749,7 +1754,7 @@ impl AppEndpoint {
 
                 let chunk_group = chunking_context
                     .evaluated_chunk_group_assets(
-                        app_entry.rsc_entry.ident(),
+                        app_entry.rsc_entry.ident().await?,
                         ChunkGroup::Entry(vec![app_entry.rsc_entry]),
                         module_graph,
                         availability_info,
@@ -1794,10 +1799,7 @@ impl AppEndpoint {
                             availability_info,
                         } = *chunking_context
                             .chunk_group(
-                                AssetIdent::from_path(
-                                    this.app_project.project().project_path().owned().await?,
-                                )
-                                .with_modifier(rcstr!("server-utils")),
+                                server_utils_ident(this.app_project.project()).await?,
                                 // TODO this should be ChunkGroup::Shared
                                 ChunkGroup::Entry(server_utils),
                                 module_graph,
@@ -1827,10 +1829,19 @@ impl AppEndpoint {
                                 .saturating_sub(1),
                         )
                     {
-                        let span = tracing::trace_span!(
-                            "layout segment",
-                            name = display(server_component.ident().to_string().await?)
-                        );
+                        let span =
+                            tracing::trace_span!("layout segment", name = tracing::field::Empty);
+                        if !span.is_disabled() {
+                            span.record(
+                                "name",
+                                server_component
+                                    .ident()
+                                    .await?
+                                    .value_to_string()
+                                    .await?
+                                    .as_str(),
+                            );
+                        }
                         async {
                             let ChunkGroupResult {
                                 assets,
@@ -1838,7 +1849,7 @@ impl AppEndpoint {
                                 availability_info,
                             } = *chunking_context
                                 .chunk_group(
-                                    server_component.ident(),
+                                    server_component.ident().await?,
                                     // TODO this should be ChunkGroup::Shared
                                     ChunkGroup::Entry(vec![ResolvedVc::upcast(
                                         server_component.await?.module,
@@ -1868,7 +1879,7 @@ impl AppEndpoint {
                             availability_info,
                         } = *chunking_context
                             .chunk_group(
-                                server_action_manifest_loader.ident(),
+                                server_action_manifest_loader.ident().await?,
                                 ChunkGroup::Entry(vec![ResolvedVc::upcast(
                                     server_action_manifest_loader,
                                 )]),
@@ -1913,6 +1924,20 @@ impl AppEndpoint {
             }
         })
     }
+}
+
+#[turbo_tasks::function]
+async fn client_shared_chunks_ident(project: ResolvedVc<Project>) -> Result<Vc<AssetIdent>> {
+    let mut ident = AssetIdent::from_path(project.project_path().owned().await?);
+    ident.add_modifier(rcstr!("client-shared-chunks"));
+    Ok(ident.cell())
+}
+
+#[turbo_tasks::function]
+async fn server_utils_ident(project: ResolvedVc<Project>) -> Result<Vc<AssetIdent>> {
+    let mut ident = AssetIdent::from_path(project.project_path().owned().await?);
+    ident.add_modifier(rcstr!("server-utils"));
+    Ok(ident.cell())
 }
 
 async fn create_app_paths_manifest(

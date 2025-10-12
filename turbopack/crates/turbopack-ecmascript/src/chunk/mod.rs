@@ -10,7 +10,7 @@ use std::fmt::Write;
 
 use anyhow::Result;
 use turbo_rcstr::{RcStr, rcstr};
-use turbo_tasks::{ResolvedVc, TryFlatJoinIterExt, TryJoinIterExt, ValueToString, Vc};
+use turbo_tasks::{ResolvedVc, TryFlatJoinIterExt, ValueToString, Vc};
 use turbo_tasks_fs::FileSystem;
 use turbopack_core::{
     chunk::{Chunk, ChunkItem, ChunkItems, ChunkingContext, ModuleIds},
@@ -72,7 +72,7 @@ impl Chunk for EcmascriptChunk {
     async fn ident(&self) -> Result<Vc<AssetIdent>> {
         let chunk_items = &*self.content.included_chunk_items().await?;
         let mut common_path = if let Some(chunk_item) = chunk_items.first() {
-            let path = chunk_item.asset_ident().path().owned().await?;
+            let path = chunk_item.asset_ident().path().await?;
             Some(path)
         } else {
             None
@@ -93,33 +93,22 @@ impl Chunk for EcmascriptChunk {
             }
         }
 
-        let assets = chunk_items
-            .iter()
-            .map(|&chunk_item| async move {
-                Ok((
-                    rcstr!("chunk item"),
-                    chunk_item.content_ident().to_resolved().await?,
-                ))
-            })
-            .try_join()
+        let mut ident = AssetIdent::from_path(if let Some(common_path) = common_path {
+            common_path
+        } else {
+            ServerFileSystem::new().root().owned().await?
+        });
+
+        ident
+            .add_assets(
+                chunk_items
+                    .iter()
+                    .map(|&chunk_item| (rcstr!("chunk item"), chunk_item.content_ident()))
+                    .collect::<Vec<_>>(),
+            )
             .await?;
 
-        let ident = AssetIdent {
-            path: if let Some(common_path) = common_path {
-                common_path
-            } else {
-                ServerFileSystem::new().root().owned().await?
-            },
-            query: RcStr::default(),
-            fragment: RcStr::default(),
-            assets,
-            modifiers: Vec::new(),
-            parts: Vec::new(),
-            layer: None,
-            content_type: None,
-        };
-
-        Ok(AssetIdent::new(ident))
+        Ok(ident.cell())
     }
 
     #[turbo_tasks::function]
@@ -150,7 +139,7 @@ impl ValueToString for EcmascriptChunk {
     #[turbo_tasks::function]
     async fn to_string(self: Vc<Self>) -> Result<Vc<RcStr>> {
         Ok(Vc::cell(
-            format!("chunk {}", self.ident().to_string().await?).into(),
+            format!("chunk {}", self.ident().await?.value_to_string().await?).into(),
         ))
     }
 }
@@ -171,8 +160,8 @@ impl Introspectable for EcmascriptChunk {
     }
 
     #[turbo_tasks::function]
-    fn title(self: Vc<Self>) -> Vc<RcStr> {
-        self.ident().to_string()
+    async fn title(self: Vc<Self>) -> Result<Vc<RcStr>> {
+        Ok(self.ident().await?.value_to_string())
     }
 
     #[turbo_tasks::function]
@@ -181,7 +170,11 @@ impl Introspectable for EcmascriptChunk {
         let this = self.await?;
         details += "Chunk items:\n\n";
         for chunk_item in this.content.included_chunk_items().await? {
-            writeln!(details, "- {}", chunk_item.asset_ident().to_string().await?)?;
+            writeln!(
+                details,
+                "- {}",
+                chunk_item.asset_ident().await?.value_to_string().await?
+            )?;
         }
         Ok(Vc::cell(details.into()))
     }

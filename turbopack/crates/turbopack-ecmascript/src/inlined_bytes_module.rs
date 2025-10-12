@@ -2,7 +2,7 @@ use std::io::{Read, Write};
 
 use anyhow::{Result, bail};
 use turbo_rcstr::rcstr;
-use turbo_tasks::{ResolvedVc, ValueToString, Vc};
+use turbo_tasks::{ResolvedVc, Vc};
 use turbo_tasks_fs::{FileContent, glob::Glob, rope::RopeBuilder};
 use turbopack_core::{
     asset::{Asset, AssetContent},
@@ -38,10 +38,10 @@ impl InlinedBytesJsModule {
 #[turbo_tasks::value_impl]
 impl Module for InlinedBytesJsModule {
     #[turbo_tasks::function]
-    fn ident(&self) -> Vc<AssetIdent> {
-        self.source
-            .ident()
-            .with_modifier(rcstr!("static bytes in ecmascript"))
+    async fn ident(&self) -> Result<Vc<AssetIdent>> {
+        let mut ident = self.source.ident().owned().await?;
+        ident.add_modifier(rcstr!("static bytes in ecmascript"));
+        Ok(ident.cell())
     }
 }
 
@@ -145,7 +145,10 @@ var decode = Uint8Array.fromBase64 || function Uint8Array_fromBase64(base64) {
                 .into())
             }
             FileContent::NotFound => {
-                bail!("File not found: {}", self.module.ident().to_string().await?);
+                bail!(
+                    "File not found: {}",
+                    self.module.ident().await?.value_to_string().await?
+                );
             }
         }
     }

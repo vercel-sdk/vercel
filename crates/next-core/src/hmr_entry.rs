@@ -7,8 +7,8 @@ use turbo_tasks_fs::{FileSystem, VirtualFileSystem, glob::Glob, rope::RopeBuilde
 use turbopack_core::{
     asset::{Asset, AssetContent},
     chunk::{
-        ChunkItem, ChunkType, ChunkableModule, ChunkableModuleReference, ChunkingContext,
-        EvaluatableAsset,
+        ChunkItem, ChunkItemExt, ChunkType, ChunkableModule, ChunkableModuleReference,
+        ChunkingContext, EvaluatableAsset,
     },
     ident::AssetIdent,
     module::Module,
@@ -34,22 +34,20 @@ async fn hmr_entry_point_base_ident() -> Result<Vc<AssetIdent>> {
             .root()
             .await?
             .join("hmr-entry.js")?,
-    ))
+    )
+    .cell())
 }
 
 #[turbo_tasks::value(shared)]
 pub struct HmrEntryModule {
-    pub ident: ResolvedVc<AssetIdent>,
+    pub ident: AssetIdent,
     pub module: ResolvedVc<Box<dyn ChunkableModule>>,
 }
 
 #[turbo_tasks::value_impl]
 impl HmrEntryModule {
     #[turbo_tasks::function]
-    pub fn new(
-        ident: ResolvedVc<AssetIdent>,
-        module: ResolvedVc<Box<dyn ChunkableModule>>,
-    ) -> Vc<Self> {
+    pub fn new(ident: AssetIdent, module: ResolvedVc<Box<dyn ChunkableModule>>) -> Vc<Self> {
         Self { ident, module }.cell()
     }
 }
@@ -57,8 +55,10 @@ impl HmrEntryModule {
 #[turbo_tasks::value_impl]
 impl Module for HmrEntryModule {
     #[turbo_tasks::function]
-    fn ident(&self) -> Vc<AssetIdent> {
-        hmr_entry_point_base_ident().with_asset(rcstr!("ENTRY"), *self.ident)
+    async fn ident(&self) -> Result<Vc<AssetIdent>> {
+        let mut ident = hmr_entry_point_base_ident().owned().await?;
+        ident.add_asset(rcstr!("ENTRY"), &self.ident).await?;
+        Ok(ident.cell())
     }
 
     #[turbo_tasks::function]
@@ -184,7 +184,7 @@ impl EcmascriptChunkItem for HmrEntryChunkItem {
         let this = self.module.await?;
         let module = this.module;
         let chunk_item = module.as_chunk_item(*self.module_graph, *self.chunking_context);
-        let id = self.chunking_context.chunk_item_id(chunk_item).await?;
+        let id = chunk_item.id().await?;
 
         let mut code = RopeBuilder::default();
         writeln!(code, "{TURBOPACK_REQUIRE}({});", StringifyJs(&id))?;

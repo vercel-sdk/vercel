@@ -38,18 +38,18 @@ impl NextServerUtilityModule {
     }
 
     #[turbo_tasks::function]
-    pub fn server_path(&self) -> Vc<FileSystemPath> {
-        self.module.ident().path()
+    pub async fn server_path(&self) -> Result<Vc<FileSystemPath>> {
+        Ok(self.module.ident().path().await?.cell())
     }
 }
 
 #[turbo_tasks::value_impl]
 impl Module for NextServerUtilityModule {
     #[turbo_tasks::function]
-    fn ident(&self) -> Vc<AssetIdent> {
-        self.module
-            .ident()
-            .with_modifier(rcstr!("Next.js server utility"))
+    async fn ident(&self) -> Result<Vc<AssetIdent>> {
+        let mut ident = self.module.ident().owned().await?;
+        ident.add_modifier(rcstr!("Next.js server utility"));
+        Ok(ident.cell())
     }
 
     #[turbo_tasks::function]

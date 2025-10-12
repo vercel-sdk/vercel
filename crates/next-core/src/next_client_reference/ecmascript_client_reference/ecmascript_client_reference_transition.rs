@@ -52,22 +52,18 @@ impl Transition for NextEcmascriptClientReferenceTransition {
 
         let this = self.await?;
 
-        let ident = match part {
-            Some(part) => source.ident().with_part(part.clone()),
-            None => source.ident(),
-        };
-        let ident_ref = ident.await?;
-        let ident_path = ident_ref.path.clone();
-        let client_source = if ident_path.path.contains("next/dist/esm/") {
-            let path = ident_ref
+        let ident = source.ident().owned().await?;
+
+        let client_source = if ident.path.path.contains("next/dist/esm/") {
+            let path = ident
                 .path
                 .root()
                 .await?
-                .join(&ident_path.path.replace("next/dist/esm/", "next/dist/"))?;
+                .join(&ident.path.path.replace("next/dist/esm/", "next/dist/"))?;
             Vc::upcast(FileSource::new_with_query_and_fragment(
                 path,
-                ident_ref.query.clone(),
-                ident_ref.fragment.clone(),
+                ident.query().into(),
+                ident.fragment().into(),
             ))
         } else {
             source
@@ -111,12 +107,19 @@ impl Transition for NextEcmascriptClientReferenceTransition {
             *module_asset_context.compile_time_info,
             *module_asset_context.module_options_context,
             *module_asset_context.resolve_options_context,
-            module_asset_context.layer.clone(),
+            module_asset_context.layer,
         );
 
         Ok(ProcessResult::Module(ResolvedVc::upcast(
             EcmascriptClientReferenceModule::new(
-                ident,
+                match part {
+                    Some(part) => {
+                        let mut ident = ident;
+                        ident.add_part(part);
+                        ident
+                    }
+                    None => ident,
+                },
                 Vc::upcast(server_context),
                 *client_module,
                 *ssr_module,

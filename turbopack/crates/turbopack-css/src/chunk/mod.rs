@@ -90,7 +90,7 @@ impl CssChunk {
                 &*this.chunking_context.minify_type().await?,
                 MinifyType::NoMinify
             ) {
-                let id = css_item.asset_ident().to_string().await?;
+                let id = css_item.asset_ident().await?.value_to_string().await?;
                 writeln!(body, "/* {id} */")?;
             }
 
@@ -155,8 +155,7 @@ impl CssChunk {
     async fn ident_for_path(&self) -> Result<Vc<AssetIdent>> {
         let CssChunkContent { chunk_items, .. } = &*self.content.await?;
         let mut common_path = if let Some(chunk_item) = chunk_items.first() {
-            let path = chunk_item.asset_ident().path().owned().await?;
-            Some((path.clone(), path))
+            Some(chunk_item.asset_ident().path().await?)
         } else {
             None
         };
@@ -164,46 +163,34 @@ impl CssChunk {
         // The included chunk items and the availability info describe the chunk
         // uniquely
         for &chunk_item in chunk_items.iter() {
-            if let Some((common_path_vc, common_path_ref)) = common_path.as_mut() {
+            if let Some(common_path_ref) = common_path.as_mut() {
                 let path = chunk_item.asset_ident().path().await?;
                 while !path.is_inside_or_equal_ref(common_path_ref) {
-                    let parent = common_path_vc.parent();
-                    if parent == *common_path_vc {
+                    let parent = common_path_ref.parent();
+                    if parent == *common_path_ref {
                         common_path = None;
                         break;
                     }
-                    *common_path_vc = parent;
-                    *common_path_ref = common_path_vc.clone();
+                    *common_path_ref = parent;
                 }
             }
         }
-        let assets = chunk_items
-            .iter()
-            .map(|chunk_item| async move {
-                Ok((
-                    rcstr!("chunk item"),
-                    chunk_item.content_ident().to_resolved().await?,
-                ))
-            })
-            .try_join()
+
+        let mut ident = AssetIdent::from_path(if let Some(common_path) = common_path {
+            common_path
+        } else {
+            ServerFileSystem::new().root().owned().await?
+        });
+        ident
+            .add_assets(
+                chunk_items
+                    .iter()
+                    .map(|chunk_item| (rcstr!("chunk item"), chunk_item.content_ident()))
+                    .collect::<Vec<_>>(),
+            )
             .await?;
 
-        let ident = AssetIdent {
-            path: if let Some((common_path, _)) = common_path {
-                common_path
-            } else {
-                ServerFileSystem::new().root().owned().await?
-            },
-            query: RcStr::default(),
-            fragment: RcStr::default(),
-            assets,
-            modifiers: Vec::new(),
-            parts: Vec::new(),
-            layer: None,
-            content_type: None,
-        };
-
-        Ok(AssetIdent::new(ident))
+        Ok(ident.cell())
     }
 }
 
@@ -243,7 +230,7 @@ pub struct CssChunkContent {
 impl Chunk for CssChunk {
     #[turbo_tasks::function]
     async fn ident(self: Vc<Self>) -> Result<Vc<AssetIdent>> {
-        Ok(AssetIdent::from_path(self.path().owned().await?))
+        Ok(AssetIdent::from_path(self.path().owned().await?).cell())
     }
 
     #[turbo_tasks::function]
@@ -327,7 +314,7 @@ impl OutputAsset for CssChunk {
 
         Ok(self.await?.chunking_context.chunk_path(
             Some(Vc::upcast(self)),
-            ident,
+            ident.await?,
             None,
             rcstr!(".css"),
         ))
@@ -440,7 +427,11 @@ impl Introspectable for CssChunk {
         let chunk_content = this.content.await?;
         details += "Chunk items:\n\n";
         for item in chunk_content.chunk_items.iter() {
-            writeln!(details, "- {}", item.asset_ident().to_string().await?)?;
+            writeln!(
+                details,
+                "- {}",
+                item.asset_ident().await?.value_to_string().await?
+            )?;
         }
         details += "\nContent:\n\n";
         write!(details, "{}", content.await?)?;

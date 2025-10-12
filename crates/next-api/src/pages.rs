@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use tracing::Instrument;
 use turbo_rcstr::{RcStr, rcstr};
 use turbo_tasks::{
-    Completion, FxIndexMap, NonLocalValue, ResolvedVc, TaskInput, ValueToString, Vc, fxindexmap,
+    Completion, FxIndexMap, NonLocalValue, ReadRef, ResolvedVc, TaskInput, Vc, fxindexmap,
     fxindexset, trace::TraceRawVcs,
 };
 use turbo_tasks_fs::{
@@ -50,12 +50,13 @@ use turbopack_core::{
     },
     context::AssetContext,
     file_source::FileSource,
-    ident::{AssetIdent, Layer},
+    ident::AssetIdent,
     module::Module,
     module_graph::{
         GraphEntries, ModuleGraph, SingleModuleGraph, VisitedModules,
         chunk_group_info::{ChunkGroup, ChunkGroupEntry},
     },
+    new_layer,
     output::{OptionOutputAsset, OutputAsset, OutputAssets, OutputAssetsWithReferenced},
     reference_type::{EcmaScriptModulesReferenceSubType, EntryReferenceSubType, ReferenceType},
     resolve::{origin::PlainResolveOrigin, parse::Request, pattern::Pattern},
@@ -81,6 +82,12 @@ use crate::{
     route::{Endpoint, EndpointOutput, EndpointOutputPaths, Route, Routes},
     webpack_stats::generate_webpack_stats,
 };
+
+new_layer!(CLIENT_LAYER, "client", "Browser");
+new_layer!(SSR_LAYER, "ssr", "SSR");
+new_layer!(API_LAYER, "api", "Route");
+new_layer!(EDGE_SSR_LAYER, "edge-ssr", "Edge SSR");
+new_layer!(EDGE_API_LAYER, "edge-api", "Edge Route");
 
 #[turbo_tasks::value]
 pub struct PagesProject {
@@ -379,7 +386,7 @@ impl PagesProject {
             self.project().client_compile_time_info(),
             self.client_module_options_context(),
             self.client_resolve_options_context(),
-            Layer::new_with_user_friendly_name(rcstr!("client"), rcstr!("Browser")),
+            *CLIENT_LAYER,
         )
     }
 
@@ -390,7 +397,7 @@ impl PagesProject {
             self.project().server_compile_time_info(),
             self.ssr_module_options_context(),
             self.ssr_resolve_options_context(),
-            Layer::new_with_user_friendly_name(rcstr!("ssr"), rcstr!("SSR")),
+            *SSR_LAYER,
         )
     }
 
@@ -403,7 +410,7 @@ impl PagesProject {
             self.project().server_compile_time_info(),
             self.api_module_options_context(),
             self.ssr_resolve_options_context(),
-            Layer::new_with_user_friendly_name(rcstr!("api"), rcstr!("Route")),
+            *API_LAYER,
         )
     }
 
@@ -414,7 +421,7 @@ impl PagesProject {
             self.project().edge_compile_time_info(),
             self.edge_ssr_module_options_context(),
             self.edge_ssr_resolve_options_context(),
-            Layer::new_with_user_friendly_name(rcstr!("edge-ssr"), rcstr!("Edge SSR")),
+            *EDGE_SSR_LAYER,
         )
     }
 
@@ -425,7 +432,7 @@ impl PagesProject {
             self.project().edge_compile_time_info(),
             self.edge_api_module_options_context(),
             self.edge_ssr_resolve_options_context(),
-            Layer::new_with_user_friendly_name(rcstr!("edge-api"), rcstr!("Edge Route")),
+            *EDGE_API_LAYER,
         )
     }
 
@@ -777,7 +784,7 @@ impl PageEndpoint {
                 .map(|m| ResolvedVc::upcast(*m))
                 .collect();
             let client_chunk_group = client_chunking_context.evaluated_chunk_group(
-                AssetIdent::from_path(this.page.await?.base_path.clone()),
+                ReadRef::new_owned(AssetIdent::from_path(this.page.await?.base_path.clone())),
                 ChunkGroup::Entry(evaluatable_assets),
                 module_graph,
                 AvailabilityInfo::Root,
@@ -1008,7 +1015,7 @@ impl PageEndpoint {
             for layout in [document_module, app_module].iter().flatten().copied() {
                 let span = tracing::trace_span!(
                     "layout segment",
-                    name = display(layout.ident().to_string().await?)
+                    name = display(layout.ident().await?.value_to_string().await?)
                 );
                 async {
                     let ChunkGroupResult {
@@ -1017,7 +1024,7 @@ impl PageEndpoint {
                         availability_info,
                     } = *chunking_context
                         .chunk_group(
-                            layout.ident(),
+                            layout.ident().await?,
                             ChunkGroup::Shared(layout),
                             ssr_module_graph,
                             current_availability_info,
@@ -1046,7 +1053,7 @@ impl PageEndpoint {
                     referenced_assets: edge_referenced_assets,
                 } = *edge_chunking_context
                     .evaluated_chunk_group_assets(
-                        ssr_module.ident(),
+                        ssr_module.ident().await?,
                         ChunkGroup::Entry(vec![ResolvedVc::upcast(ssr_module_evaluatable)]),
                         ssr_module_graph,
                         current_availability_info,
@@ -1243,7 +1250,7 @@ impl PageEndpoint {
         &self,
         client_chunks: ResolvedVc<OutputAssets>,
     ) -> Result<Vc<Box<dyn OutputAsset>>> {
-        let node_root = self.pages_project.project().node_root().owned().await?;
+        let node_root = self.pages_project.project().node_root().await?;
         let client_relative_path = self
             .pages_project
             .project()

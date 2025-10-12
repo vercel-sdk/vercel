@@ -6,7 +6,7 @@ use once_cell::sync::Lazy;
 use regex::Regex;
 use tracing::Instrument;
 use turbo_rcstr::rcstr;
-use turbo_tasks::{FxIndexMap, FxIndexSet, ResolvedVc, TryJoinIterExt, ValueToString, Vc};
+use turbo_tasks::{FxIndexMap, FxIndexSet, ResolvedVc, TryJoinIterExt, Vc};
 use turbo_tasks_fs::{FileContent, glob::Glob, rope::Rope};
 use turbopack::{ModuleAssetContext, module_options::CustomModuleType};
 use turbopack_core::{
@@ -88,8 +88,10 @@ impl RawEcmascriptModule {
 #[turbo_tasks::value_impl]
 impl Module for RawEcmascriptModule {
     #[turbo_tasks::function]
-    fn ident(&self) -> Vc<AssetIdent> {
-        self.source.ident().with_modifier(rcstr!("raw"))
+    async fn ident(&self) -> Result<Vc<AssetIdent>> {
+        let mut ident = self.source.ident().owned().await?;
+        ident.add_modifier(rcstr!("raw"));
+        Ok(ident.cell())
     }
 }
 
@@ -169,7 +171,7 @@ impl EcmascriptChunkItem for RawEcmascriptChunkItem {
     async fn content(&self) -> Result<Vc<EcmascriptChunkItemContent>> {
         let span = tracing::info_span!(
             "code generation raw module",
-            name = display(self.module.ident().to_string().await?)
+            name = display(self.module.ident().await?.value_to_string().await?)
         );
 
         async {
@@ -256,7 +258,7 @@ impl EcmascriptChunkItem for RawEcmascriptChunkItem {
             let source_map = if let Some((source_map, _)) = parse_source_map_comment(
                 source,
                 Either::Right(&content_str),
-                &*self.module.ident().path().await?,
+                &self.module.ident().path().await?,
             )
             .await?
             {
