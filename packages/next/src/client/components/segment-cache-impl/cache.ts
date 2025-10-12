@@ -3,10 +3,7 @@ import type {
   RootTreePrefetch,
   SegmentPrefetch,
 } from '../../../server/app-render/collect-segment-data'
-import type {
-  HeadData,
-  LoadingModuleData,
-} from '../../../shared/lib/app-router-types'
+import type { LoadingModuleData } from '../../../shared/lib/app-router-types'
 import type {
   CacheNodeSeedData,
   DynamicParamTypesShort,
@@ -38,7 +35,7 @@ import {
 import { getAppBuildId } from '../../app-build-id'
 import { createHrefFromUrl } from '../router-reducer/create-href-from-url'
 import type {
-  NormalizedHref,
+  NormalizedPathname,
   NormalizedNextUrl,
   NormalizedSearch,
   RouteCacheKey,
@@ -54,14 +51,27 @@ import {
   parseDynamicParamFromURLPart,
   type RouteParam,
 } from '../../route-params'
-import { createTupleMap, type TupleMap, type Prefix } from './tuple-map'
-import { createLRU } from './lru'
+import {
+  createCacheMap,
+  getFromCacheMap,
+  getRevalidatingValueFromCacheMap,
+  setInCacheMap,
+  setSizeInCacheMap,
+  deleteFromCacheMap,
+  isValueExpired,
+  Fallback,
+  type CacheMap,
+  type MapEntry,
+  type FallbackType,
+} from './cache-map'
 import {
   appendSegmentCacheKeyPart,
   appendSegmentRequestKeyPart,
   convertSegmentPathToStaticExportFilename,
   createSegmentCacheKeyPart,
   createSegmentRequestKeyPart,
+  HEAD_CACHE_KEY,
+  HEAD_REQUEST_KEY,
   ROOT_SEGMENT_CACHE_KEY,
   ROOT_SEGMENT_REQUEST_KEY,
   type SegmentCacheKey,
@@ -130,21 +140,17 @@ export type RouteTree = {
 }
 
 type RouteCacheEntryShared = {
-  staleAt: number
   // This is false only if we're certain the route cannot be intercepted. It's
   // true in all other cases, including on initialization when we haven't yet
   // received a response from the server.
   couldBeIntercepted: boolean
 
-  // See comment in scheduler.ts for context
-  TODO_metadataStatus: EntryStatus.Empty | EntryStatus.Fulfilled
-  TODO_isHeadDynamic: boolean
-
-  // LRU-related fields
-  keypath: null | Prefix<RouteCacheKeypath>
-  next: null | RouteCacheEntry
-  prev: null | RouteCacheEntry
+  // Map-related fields.
+  ref: null | MapEntry<RouteCacheKeypath, RouteCacheEntry>
   size: number
+  staleAt: number
+  version: number
+  revalidating: RouteCacheEntry | null
 }
 
 /**
@@ -165,8 +171,6 @@ type PendingRouteCacheEntry = RouteCacheEntryShared & {
   canonicalUrl: null
   renderedSearch: null
   tree: null
-  head: HeadData | null
-  isHeadPartial: true
   isPPREnabled: false
 }
 
@@ -176,8 +180,6 @@ type RejectedRouteCacheEntry = RouteCacheEntryShared & {
   canonicalUrl: null
   renderedSearch: null
   tree: null
-  head: null
-  isHeadPartial: true
   isPPREnabled: boolean
 }
 
@@ -187,8 +189,6 @@ export type FulfilledRouteCacheEntry = RouteCacheEntryShared & {
   canonicalUrl: string
   renderedSearch: NormalizedSearch
   tree: RouteTree
-  head: HeadData
-  isHeadPartial: boolean
   isPPREnabled: boolean
 }
 
@@ -198,15 +198,14 @@ export type RouteCacheEntry =
   | RejectedRouteCacheEntry
 
 type SegmentCacheEntryShared = {
-  staleAt: number
   fetchStrategy: FetchStrategy
-  revalidating: SegmentCacheEntry | null
 
-  // LRU-related fields
-  keypath: null | Prefix<SegmentCacheKeypath>
-  next: null | SegmentCacheEntry
-  prev: null | SegmentCacheEntry
+  // Map-related fields.
+  ref: null | MapEntry<SegmentCacheKeypath, SegmentCacheEntry>
   size: number
+  staleAt: number
+  version: number
+  revalidating: SegmentCacheEntry | null
 }
 
 export type EmptySegmentCacheEntry = SegmentCacheEntryShared & {
@@ -256,6 +255,27 @@ const isOutputExportMode =
   process.env.NODE_ENV === 'production' &&
   process.env.__NEXT_CONFIG_OUTPUT === 'export'
 
+// The Head is not actually part of the route tree, but other than that, it's
+// fetched and cached like a segment. Some functions expect a RouteTree object,
+// so rather than fork the logic in all those places, we use this "fake" one.
+export const HeadRouteTree: RouteTree = {
+  cacheKey: HEAD_CACHE_KEY,
+  requestKey: HEAD_REQUEST_KEY,
+  segment: '',
+  param: null,
+  slots: null,
+  isRootLayout: false,
+  hasLoadingBoundary: HasLoadingBoundary.SubtreeHasNoLoadingBoundary,
+  hasRuntimePrefetch: false,
+}
+
+const MetadataOnlyRequestTree: FlightRouterState = [
+  '',
+  {},
+  null,
+  'metadata-only',
+]
+
 /**
  * Ensures a minimum stale time of 30s to avoid issues where the server sends a too
  * short-lived stale time, which would prevent anything from being prefetched.
@@ -269,33 +289,18 @@ function getStaleTimeMs(staleTimeSeconds: number): number {
 // concatenate the keys into a single key, we use a multi-level map, where the
 // first level is keyed by href, the second level is keyed by Next-Url, and so
 // on (if were to add more levels).
-type RouteCacheKeypath = [NormalizedHref, NormalizedNextUrl]
-let routeCacheMap: TupleMap<RouteCacheKeypath, RouteCacheEntry> =
-  createTupleMap()
+type RouteCacheKeypath = [
+  NormalizedPathname,
+  NormalizedSearch,
+  NormalizedNextUrl | null | FallbackType,
+]
+let routeCacheMap: CacheMap<RouteCacheKeypath, RouteCacheEntry> =
+  createCacheMap()
 
-// We use an LRU for memory management. We must update this whenever we add or
-// remove a new cache entry, or when an entry changes size.
-// TODO: I chose the max size somewhat arbitrarily. Consider setting this based
-// on navigator.deviceMemory, or some other heuristic. We should make this
-// customizable via the Next.js config, too.
-const maxRouteLruSize = 10 * 1024 * 1024 // 10 MB
-let routeCacheLru = createLRU<RouteCacheEntry>(
-  maxRouteLruSize,
-  onRouteLRUEviction
-)
+export type SegmentCacheKeypath = [string, NormalizedSearch | FallbackType]
 
-type SegmentCacheKeypath = [string, NormalizedSearch]
-let segmentCacheMap: TupleMap<SegmentCacheKeypath, SegmentCacheEntry> =
-  createTupleMap()
-// NOTE: Segments and Route entries are managed by separate LRUs. We could
-// combine them into a single LRU, but because they are separate types, we'd
-// need to wrap each one in an extra LRU node (to maintain monomorphism, at the
-// cost of additional memory).
-const maxSegmentLruSize = 50 * 1024 * 1024 // 50 MB
-let segmentCacheLru = createLRU<SegmentCacheEntry>(
-  maxSegmentLruSize,
-  onSegmentLRUEviction
-)
+let segmentCacheMap: CacheMap<SegmentCacheKeypath, SegmentCacheEntry> =
+  createCacheMap()
 
 // All invalidation listeners for the whole cache are tracked in single set.
 // Since we don't yet support tag or path-based invalidation, there's no point
@@ -322,17 +327,13 @@ export function revalidateEntireCache(
   nextUrl: string | null,
   tree: FlightRouterState
 ) {
+  // Increment the current cache version. This does not eagerly evict anything
+  // from the cache, but because all the entries are versioned, and we check
+  // the version when reading from the cache, this effectively causes all
+  // entries to be evicted lazily. We do it lazily because in the future,
+  // actions like revalidateTag or refresh will not evict the entire cache,
+  // but rather some subset of the entries.
   currentCacheVersion++
-
-  // Clearing the cache also effectively rejects any pending requests, because
-  // when the response is received, it gets written into a cache entry that is
-  // no longer reachable.
-  // TODO: There's an exception to this case that we don't currently handle
-  // correctly: background revalidations. See note in `upsertSegmentEntry`.
-  routeCacheMap = createTupleMap()
-  routeCacheLru = createLRU(maxRouteLruSize, onRouteLRUEviction)
-  segmentCacheMap = createTupleMap()
-  segmentCacheLru = createLRU(maxSegmentLruSize, onSegmentLRUEviction)
 
   // Prefetch all the currently visible links again, to re-fill the cache.
   pingVisibleLinks(nextUrl, tree)
@@ -397,154 +398,79 @@ export function pingInvalidationListeners(
   }
 }
 
-export function readExactRouteCacheEntry(
-  now: number,
-  href: NormalizedHref,
-  nextUrl: NormalizedNextUrl | null
-): RouteCacheEntry | null {
-  const keypath: Prefix<RouteCacheKeypath> =
-    nextUrl === null ? [href] : [href, nextUrl]
-  const existingEntry = routeCacheMap.get(keypath)
-  if (existingEntry !== null) {
-    // Check if the entry is stale
-    if (existingEntry.staleAt > now) {
-      // Reuse the existing entry.
-
-      // Since this is an access, move the entry to the front of the LRU.
-      routeCacheLru.put(existingEntry)
-
-      return existingEntry
-    } else {
-      // Evict the stale entry from the cache.
-      deleteRouteFromCache(existingEntry, keypath)
-    }
-  }
-  return null
-}
-
 export function readRouteCacheEntry(
   now: number,
   key: RouteCacheKey
 ): RouteCacheEntry | null {
-  // First check if there's a non-intercepted entry. Most routes cannot be
-  // intercepted, so this is the common case.
-  const nonInterceptedEntry = readExactRouteCacheEntry(now, key.href, null)
-  if (nonInterceptedEntry !== null && !nonInterceptedEntry.couldBeIntercepted) {
-    // Found a match, and the route cannot be intercepted. We can reuse it.
-    return nonInterceptedEntry
-  }
-  // There was no match. Check again but include the Next-Url this time.
-  return readExactRouteCacheEntry(now, key.href, key.nextUrl)
+  const keypath: RouteCacheKeypath = [key.pathname, key.search, key.nextUrl]
+  return getFromCacheMap(now, getCurrentCacheVersion(), routeCacheMap, keypath)
 }
 
-export function getSegmentKeypath(
+export function getCanonicalSegmentKeypath(
+  route: FulfilledRouteCacheEntry,
+  cacheKey: SegmentCacheKey
+): SegmentCacheKeypath {
+  // Returns the actual keypath for a segment, without omitting any params.
+  return [
+    cacheKey,
+    cacheKey === HEAD_CACHE_KEY || cacheKey.endsWith('/' + PAGE_SEGMENT_KEY)
+      ? route.renderedSearch
+      : // Only page segments and the head may contain search params. There's no
+        // reason to include them in the keypath otherwise.
+        Fallback,
+  ]
+}
+
+export function getGenericSegmentKeypathFromFetchStrategy(
   fetchStrategy: FetchStrategy,
   route: FulfilledRouteCacheEntry,
   cacheKey: SegmentCacheKey
-): Prefix<SegmentCacheKeypath> {
-  // When a prefetch includes dynamic data, the search params are included
-  // in the result, so we must include the search string in the segment
-  // cache key. (Note that this is true even if the search string is empty.)
+): SegmentCacheKeypath {
+  // Returns the most generic possible keypath for a segment, based on the
+  // strategy used to fetch it, i.e. static/PPR versus runtime prefetching.
   //
-  // If we're fetching using PPR, we do not need to include the search params in
-  // the cache key, because the search params are treated as dynamic data. The
-  // cache entry is valid for all possible search param values.
-  const isDynamic =
-    fetchStrategy === FetchStrategy.Full ||
-    fetchStrategy === FetchStrategy.PPRRuntime ||
-    !route.isPPREnabled
-  return isDynamic && cacheKey.endsWith('/' + PAGE_SEGMENT_KEY)
-    ? [cacheKey, route.renderedSearch]
-    : [cacheKey]
+  // This is used when _writing_ to the cache. We want to choose the most
+  // generic keypath so that it can be reused as much as possible.
+  //
+  // We may be able to re-key the response to something even more generic once
+  // we receive it — for example, if the server tells us that the response
+  // doesn't vary on a particular param — but even before we send the request,
+  // we know somethings based on the fetch strategy alone.
+  const doesVaryOnSearchParams =
+    // Only page segments and the head may contain search params. There's no
+    // reason to include them in the keypath otherwise.
+    (cacheKey === HEAD_CACHE_KEY ||
+      cacheKey.endsWith('/' + PAGE_SEGMENT_KEY)) &&
+    // Only a runtime prefetch will include search params in the result. Static
+    // prefetches never include search params, so they can be reused across all
+    // possible search param values.
+    (fetchStrategy === FetchStrategy.Full ||
+      fetchStrategy === FetchStrategy.PPRRuntime)
+  const keypath: SegmentCacheKeypath = [
+    cacheKey,
+
+    doesVaryOnSearchParams ? route.renderedSearch : Fallback,
+  ]
+  return keypath
 }
 
 export function readSegmentCacheEntry(
   now: number,
-  route: FulfilledRouteCacheEntry,
-  cacheKey: SegmentCacheKey
+  keypath: SegmentCacheKeypath
 ): SegmentCacheEntry | null {
-  if (!cacheKey.endsWith('/' + PAGE_SEGMENT_KEY)) {
-    // Fast path. Search params only exist on page segments.
-    return readExactSegmentCacheEntry(now, [cacheKey])
-  }
-
-  const renderedSearch = route.renderedSearch
-  if (renderedSearch !== null) {
-    // Page segments may or may not contain search params. If they were prefetched
-    // using a dynamic request, then we will have an entry with search params.
-    // Check for that case first.
-    const entryWithSearchParams = readExactSegmentCacheEntry(now, [
-      cacheKey,
-      renderedSearch,
-    ])
-    if (entryWithSearchParams !== null) {
-      return entryWithSearchParams
-    }
-  }
-
-  // If we did not find an entry with the given search params, check for a
-  // "fallback" entry, where the search params are treated as dynamic data. This
-  // is the common case because PPR/static prerenders always treat search params
-  // as dynamic.
-  //
-  // See corresponding logic in `getSegmentKeypath`.
-  const entryWithoutSearchParams = readExactSegmentCacheEntry(now, [cacheKey])
-  return entryWithoutSearchParams
-}
-
-function readExactSegmentCacheEntry(
-  now: number,
-  keypath: Prefix<SegmentCacheKeypath>
-): SegmentCacheEntry | null {
-  const existingEntry = segmentCacheMap.get(keypath)
-  if (existingEntry !== null) {
-    // Check if the entry is stale
-    if (existingEntry.staleAt > now) {
-      // Reuse the existing entry.
-
-      // Since this is an access, move the entry to the front of the LRU.
-      segmentCacheLru.put(existingEntry)
-
-      return existingEntry
-    } else {
-      // This is a stale entry.
-      const revalidatingEntry = existingEntry.revalidating
-      if (revalidatingEntry !== null) {
-        // There's a revalidation in progress. Upsert it.
-        const upsertedEntry = upsertSegmentEntry(
-          now,
-          keypath,
-          revalidatingEntry
-        )
-        if (upsertedEntry !== null && upsertedEntry.staleAt > now) {
-          // We can use the upserted revalidation entry.
-          return upsertedEntry
-        }
-      } else {
-        // Evict the stale entry from the cache.
-        deleteSegmentFromCache(existingEntry, keypath)
-      }
-    }
-  }
-  return null
+  return getFromCacheMap(
+    now,
+    getCurrentCacheVersion(),
+    segmentCacheMap,
+    keypath
+  )
 }
 
 function readRevalidatingSegmentCacheEntry(
   now: number,
   owner: SegmentCacheEntry
 ): SegmentCacheEntry | null {
-  const existingRevalidation = owner.revalidating
-  if (existingRevalidation !== null) {
-    if (existingRevalidation.staleAt > now) {
-      // There's already a revalidation in progress. Or a previous revalidation
-      // failed and it has not yet expired.
-      return existingRevalidation
-    } else {
-      // Clear the stale revalidation from its owner.
-      clearRevalidatingSegmentFromOwner(owner)
-    }
-  }
-  return null
+  return getRevalidatingValueFromCacheMap(now, getCurrentCacheVersion(), owner)
 }
 
 export function waitForSegmentCacheEntry(
@@ -583,11 +509,6 @@ export function readOrCreateRouteCacheEntry(
     status: EntryStatus.Empty,
     blockedTasks: null,
     tree: null,
-    head: null,
-    isHeadPartial: true,
-    // Since this is an empty entry, there's no reason to ever evict it. It will
-    // be updated when the data is populated.
-    staleAt: Infinity,
     // This is initialized to true because we don't know yet whether the route
     // could be intercepted. It's only set to false once we receive a response
     // from the server.
@@ -596,22 +517,17 @@ export function readOrCreateRouteCacheEntry(
     isPPREnabled: false,
     renderedSearch: null,
 
-    TODO_metadataStatus: EntryStatus.Empty,
-    TODO_isHeadDynamic: false,
-
-    // LRU-related fields
-    keypath: null,
-    next: null,
-    prev: null,
+    // Map-related fields
+    ref: null,
     size: 0,
+    // Since this is an empty entry, there's no reason to ever evict it. It will
+    // be updated when the data is populated.
+    staleAt: Infinity,
+    version: getCurrentCacheVersion(),
+    revalidating: null,
   }
-  const keypath: Prefix<RouteCacheKeypath> =
-    key.nextUrl === null ? [key.href] : [key.href, key.nextUrl]
-  routeCacheMap.set(keypath, pendingEntry)
-  // Stash the keypath on the entry so we know how to remove it from the map
-  // if it gets evicted from the LRU.
-  pendingEntry.keypath = keypath
-  routeCacheLru.put(pendingEntry)
+  const keypath: RouteCacheKeypath = [key.pathname, key.search, key.nextUrl]
+  setInCacheMap(routeCacheMap, keypath, pendingEntry)
   return pendingEntry
 }
 
@@ -667,36 +583,6 @@ export function requestOptimisticRouteCacheEntry(
 
   // Now we have a base route tree we can "patch" with our optimistic values.
 
-  const TODO_isHeadDynamic = routeWithNoSearchParams.TODO_isHeadDynamic
-  let head
-  let isHeadPartial
-  let TODO_metadataStatus: EntryStatus.Empty | EntryStatus.Fulfilled
-  if (TODO_isHeadDynamic) {
-    // If the head was fetched via dynamic request, then we don't know
-    // whether it accessed search params. So we must be conservative — we
-    // cannot reuse it. The head will stream in during the dynamic navigation.
-    // TODO: When Cache Components is enabled, we should track whether the
-    // head varied on search params.
-    // TODO: Because we're rendering a `null` viewport as the partial state, the
-    // viewport will not block the navigation; it will stream in later,
-    // alongside the metadata. Viewport is supposed to be blocking. This is
-    // a subtle bug in the old implementation that we've preserved here. It's
-    // rare enough that we're not going to fix it for apps that don't enable
-    // Cache Components; when Cache Components is enabled, though, we should
-    // use an infinite promise here to block the navigation. But only if the
-    // entry actually varies on search params.
-    head = [null, null]
-    // Setting this to `true` ensures that on navigation, the head is requested.
-    isHeadPartial = true
-    TODO_metadataStatus = EntryStatus.Empty
-  } else {
-    // The head was fetched via a static/PPR request. So it's guaranteed to
-    // not contain search params. We can reuse it.
-    head = routeWithNoSearchParams.head
-    isHeadPartial = routeWithNoSearchParams.isHeadPartial
-    TODO_metadataStatus = EntryStatus.Empty
-  }
-
   // Optimistically assume that redirects for the requested pathname do
   // not vary on the search string. Therefore, if the base route was
   // redirected to a different search string, then the optimistic route
@@ -739,23 +625,18 @@ export function requestOptimisticRouteCacheEntry(
     // This isn't cloned because it's instance-specific
     blockedTasks: null,
     tree: routeWithNoSearchParams.tree,
-    head,
-    isHeadPartial,
-    staleAt: routeWithNoSearchParams.staleAt,
     couldBeIntercepted: routeWithNoSearchParams.couldBeIntercepted,
     isPPREnabled: routeWithNoSearchParams.isPPREnabled,
 
     // Override the rendered search with the optimistic value.
     renderedSearch: optimisticRenderedSearch,
 
-    TODO_metadataStatus,
-    TODO_isHeadDynamic,
-
-    // LRU-related fields
-    keypath: null,
-    next: null,
-    prev: null,
+    // Map-related fields
+    ref: null,
     size: 0,
+    staleAt: routeWithNoSearchParams.staleAt,
+    version: routeWithNoSearchParams.version,
+    revalidating: null,
   }
 
   // Do not insert this entry into the cache. It only exists so we can
@@ -773,18 +654,19 @@ export function readOrCreateSegmentCacheEntry(
   route: FulfilledRouteCacheEntry,
   cacheKey: SegmentCacheKey
 ): SegmentCacheEntry {
-  const keypath = getSegmentKeypath(fetchStrategy, route, cacheKey)
-  const existingEntry = readExactSegmentCacheEntry(now, keypath)
+  const canonicalKeypath = getCanonicalSegmentKeypath(route, cacheKey)
+  const existingEntry = readSegmentCacheEntry(now, canonicalKeypath)
   if (existingEntry !== null) {
     return existingEntry
   }
   // Create a pending entry and add it to the cache.
+  const genericKeypath = getGenericSegmentKeypathFromFetchStrategy(
+    fetchStrategy,
+    route,
+    cacheKey
+  )
   const pendingEntry = createDetachedSegmentCacheEntry(route.staleAt)
-  segmentCacheMap.set(keypath, pendingEntry)
-  // Stash the keypath on the entry so we know how to remove it from the map
-  // if it gets evicted from the LRU.
-  pendingEntry.keypath = keypath
-  segmentCacheLru.put(pendingEntry)
+  setInCacheMap(segmentCacheMap, genericKeypath, pendingEntry)
   return pendingEntry
 }
 
@@ -792,6 +674,13 @@ export function readOrCreateRevalidatingSegmentEntry(
   now: number,
   prevEntry: SegmentCacheEntry
 ): SegmentCacheEntry {
+  // TODO: Once we implement Fallback behavior for params, where an entry is
+  // re-keyed based on response information, we'll need to account for the
+  // possibility that the keypath of the previous entry is more generic than
+  // the keypath of the revalidating entry. In other words, the server could
+  // return a less generic entry upon revalidation. For now, though, this isn't
+  // a concern because the keypath is based solely on the prefetch strategy,
+  // not on data contained in the response.
   const existingRevalidation = readRevalidatingSegmentCacheEntry(now, prevEntry)
   if (existingRevalidation !== null) {
     return existingRevalidation
@@ -815,7 +704,7 @@ export function readOrCreateRevalidatingSegmentEntry(
 
 export function upsertSegmentEntry(
   now: number,
-  keypath: Prefix<SegmentCacheKeypath>,
+  keypath: SegmentCacheKeypath,
   candidateEntry: SegmentCacheEntry
 ): SegmentCacheEntry | null {
   // We have a new entry that has not yet been inserted into the cache. Before
@@ -824,7 +713,13 @@ export function upsertSegmentEntry(
   // TODO: We should not upsert an entry if its key was invalidated in the time
   // since the request was made. We can do that by passing the "owner" entry to
   // this function and confirming it's the same as `existingEntry`.
-  const existingEntry = readExactSegmentCacheEntry(now, keypath)
+
+  if (isValueExpired(now, getCurrentCacheVersion(), candidateEntry)) {
+    // The entry is expired. We cannot upsert it.
+    return null
+  }
+
+  const existingEntry = readSegmentCacheEntry(now, keypath)
   if (existingEntry !== null) {
     // Don't replace a more specific segment with a less-specific one. A case where this
     // might happen is if the existing segment was fetched via
@@ -854,13 +749,9 @@ export function upsertSegmentEntry(
     }
 
     // Evict the existing entry from the cache.
-    deleteSegmentFromCache(existingEntry, keypath)
+    deleteFromCacheMap(existingEntry)
   }
-  segmentCacheMap.set(keypath, candidateEntry)
-  // Stash the keypath on the entry so we know how to remove it from the map
-  // if it gets evicted from the LRU.
-  candidateEntry.keypath = keypath
-  segmentCacheLru.put(candidateEntry)
+  setInCacheMap(segmentCacheMap, keypath, candidateEntry)
   return candidateEntry
 }
 
@@ -872,18 +763,17 @@ export function createDetachedSegmentCacheEntry(
     // Default to assuming the fetch strategy will be PPR. This will be updated
     // when a fetch is actually initiated.
     fetchStrategy: FetchStrategy.PPR,
-    revalidating: null,
     rsc: null,
     loading: null,
-    staleAt,
     isPartial: true,
     promise: null,
 
-    // LRU-related fields
-    keypath: null,
-    next: null,
-    prev: null,
+    // Map-related fields
+    ref: null,
     size: 0,
+    staleAt,
+    version: 0,
+    revalidating: null,
   }
   return emptyEntry
 }
@@ -895,26 +785,13 @@ export function upgradeToPendingSegment(
   const pendingEntry: PendingSegmentCacheEntry = emptyEntry as any
   pendingEntry.status = EntryStatus.Pending
   pendingEntry.fetchStrategy = fetchStrategy
+  // Set the version here, since this is right before the request is initiated.
+  // The next time the global cache version is incremented, the entry will
+  // effectively be evicted. This happens before initiating the request, rather
+  // than when receiving the response, because it's guaranteed to happen
+  // before the data is read on the server.
+  pendingEntry.version = getCurrentCacheVersion()
   return pendingEntry
-}
-
-function deleteRouteFromCache(
-  entry: RouteCacheEntry,
-  keypath: Prefix<RouteCacheKeypath>
-): void {
-  pingBlockedTasks(entry)
-  routeCacheMap.delete(keypath)
-  routeCacheLru.delete(entry)
-}
-
-function deleteSegmentFromCache(
-  entry: SegmentCacheEntry,
-  keypath: Prefix<SegmentCacheKeypath>
-): void {
-  cancelEntryListeners(entry)
-  segmentCacheMap.delete(keypath)
-  segmentCacheLru.delete(entry)
-  clearRevalidatingSegmentFromOwner(entry)
 }
 
 function clearRevalidatingSegmentFromOwner(owner: SegmentCacheEntry): void {
@@ -936,26 +813,6 @@ export function resetRevalidatingSegmentEntry(
   const emptyEntry = createDetachedSegmentCacheEntry(owner.staleAt)
   owner.revalidating = emptyEntry
   return emptyEntry
-}
-
-function onRouteLRUEviction(entry: RouteCacheEntry): void {
-  // The LRU evicted this entry. Remove it from the map.
-  const keypath = entry.keypath
-  if (keypath !== null) {
-    entry.keypath = null
-    pingBlockedTasks(entry)
-    routeCacheMap.delete(keypath)
-  }
-}
-
-function onSegmentLRUEviction(entry: SegmentCacheEntry): void {
-  // The LRU evicted this entry. Remove it from the map.
-  const keypath = entry.keypath
-  if (keypath !== null) {
-    entry.keypath = null
-    cancelEntryListeners(entry)
-    segmentCacheMap.delete(keypath)
-  }
 }
 
 function cancelEntryListeners(entry: SegmentCacheEntry): void {
@@ -985,26 +842,20 @@ function pingBlockedTasks(entry: {
 function fulfillRouteCacheEntry(
   entry: RouteCacheEntry,
   tree: RouteTree,
-  head: HeadData,
-  isHeadPartial: boolean,
   staleAt: number,
   couldBeIntercepted: boolean,
   canonicalUrl: string,
   renderedSearch: NormalizedSearch,
-  isPPREnabled: boolean,
-  isHeadDynamic: boolean
+  isPPREnabled: boolean
 ): FulfilledRouteCacheEntry {
   const fulfilledEntry: FulfilledRouteCacheEntry = entry as any
   fulfilledEntry.status = EntryStatus.Fulfilled
   fulfilledEntry.tree = tree
-  fulfilledEntry.head = head
-  fulfilledEntry.isHeadPartial = isHeadPartial
   fulfilledEntry.staleAt = staleAt
   fulfilledEntry.couldBeIntercepted = couldBeIntercepted
   fulfilledEntry.canonicalUrl = canonicalUrl
   fulfilledEntry.renderedSearch = renderedSearch
   fulfilledEntry.isPPREnabled = isPPREnabled
-  fulfilledEntry.TODO_isHeadDynamic = isHeadDynamic
   pingBlockedTasks(entry)
   return fulfilledEntry
 }
@@ -1314,7 +1165,8 @@ export async function fetchRouteOnCacheMiss(
   // fetch that gets issued on a cache miss. Notice it writes the result to the
   // cache entry directly, rather than return data that is then written by
   // the caller.
-  const href = key.href
+  const pathname = key.pathname
+  const search = key.search
   const nextUrl = key.nextUrl
   const segmentPath = '/_tree' as SegmentRequestKey
 
@@ -1328,6 +1180,7 @@ export async function fetchRouteOnCacheMiss(
   }
 
   try {
+    const url = new URL(pathname + search, location.origin)
     let response
     let urlAfterRedirects
     if (isOutputExportMode) {
@@ -1358,8 +1211,7 @@ export async function fetchRouteOnCacheMiss(
       // NOTE: We could embed the route tree into the HTML document, to avoid
       // a second request. We're not doing that currently because it would make
       // the HTML document larger and affect normal page loads.
-      const url = new URL(href)
-      const htmlResponse = await fetch(href, {
+      const htmlResponse = await fetch(url, {
         headers: {
           Range: DOC_PREFETCH_RANGE_HEADER_VALUE,
         },
@@ -1383,7 +1235,6 @@ export async function fetchRouteOnCacheMiss(
       // TODO: The eventual plan is to get rid of our custom request headers and
       // encode everything into the URL, using a similar strategy to the
       // "output: export" block above.
-      const url = new URL(href)
       response = await fetchPrefetchResponse(url, headers)
       urlAfterRedirects =
         response !== null && response.redirected ? new URL(response.url) : url
@@ -1437,16 +1288,12 @@ export async function fetchRouteOnCacheMiss(
       // because all data is static in this mode.
       isOutputExportMode
 
-    // Regardless of the type of response, we will never receive dynamic
-    // metadata as part of this prefetch request.
-    const isHeadDynamic = false
-
     if (routeIsPPREnabled) {
       const prefetchStream = createPrefetchResponseStream(
         response.body,
         closed.resolve,
         function onResponseSizeUpdate(size) {
-          routeCacheLru.updateSize(entry, size)
+          setSizeInCacheMap(entry, size)
         }
       )
       const serverData = await (createFromNextReadableStream(
@@ -1479,14 +1326,11 @@ export async function fetchRouteOnCacheMiss(
       fulfillRouteCacheEntry(
         entry,
         routeTree,
-        serverData.head,
-        serverData.isHeadPartial,
         Date.now() + staleTimeMs,
         couldBeIntercepted,
         canonicalUrl,
         renderedSearch,
-        routeIsPPREnabled,
-        isHeadDynamic
+        routeIsPPREnabled
       )
     } else {
       // PPR is not enabled for this route. The server responds with a
@@ -1498,7 +1342,7 @@ export async function fetchRouteOnCacheMiss(
         response.body,
         closed.resolve,
         function onResponseSizeUpdate(size) {
-          routeCacheLru.updateSize(entry, size)
+          setSizeInCacheMap(entry, size)
         }
       )
       const serverData = await (createFromNextReadableStream(
@@ -1531,28 +1375,20 @@ export async function fetchRouteOnCacheMiss(
       )
     }
 
-    if (!couldBeIntercepted && nextUrl !== null) {
+    if (!couldBeIntercepted) {
       // This route will never be intercepted. So we can use this entry for all
       // requests to this route, regardless of the Next-Url header. This works
       // because when reading the cache we always check for a valid
       // non-intercepted entry first.
-      //
-      // Re-key the entry. Since we're in an async task, we must first confirm
-      // that the entry hasn't been concurrently modified by a different task.
-      const currentKeypath: Prefix<RouteCacheKeypath> = [href, nextUrl]
-      const expectedEntry = routeCacheMap.get(currentKeypath)
-      if (expectedEntry === entry) {
-        routeCacheMap.delete(currentKeypath)
-        const newKeypath: Prefix<RouteCacheKeypath> = [href]
-        routeCacheMap.set(newKeypath, entry)
-        // We don't need to update the LRU because the entry is already in it.
-        // But since we changed the keypath, we do need to update that, so we
-        // know how to remove it from the map if it gets evicted from the LRU.
-        entry.keypath = newKeypath
-      } else {
-        // Something else modified this entry already. Since the re-keying is
-        // just a performance optimization, we can safely skip it.
-      }
+
+      // Re-key the entry. The `set` implementation handles removing it from
+      // its previous position in the cache. We don't need to do anything to
+      // update the LRU, because the entry is already in it.
+      // TODO: Treat this as an upsert — should check if an entry already
+      // exists at the new keypath, and if so, whether we should keep that
+      // one instead.
+      const newKeypath: RouteCacheKeypath = [pathname, search, Fallback]
+      setInCacheMap(routeCacheMap, newKeypath, entry)
     }
     // Return a promise that resolves when the network connection closes, so
     // the scheduler can track the number of concurrent network connections.
@@ -1583,7 +1419,7 @@ export async function fetchSegmentOnCacheMiss(
   // are usually the same, but the canonical URL will be different if the route
   // tree response was redirected. To avoid an extra waterfall on every segment
   // request, we pass the redirected URL instead of the original one.
-  const url = new URL(route.canonicalUrl, routeKey.href)
+  const url = new URL(route.canonicalUrl, location.origin)
   const nextUrl = routeKey.nextUrl
 
   const requestKey = tree.requestKey
@@ -1644,7 +1480,7 @@ export async function fetchSegmentOnCacheMiss(
       response.body,
       closed.resolve,
       function onResponseSizeUpdate(size) {
-        segmentCacheLru.updateSize(segmentCacheEntry, size)
+        setSizeInCacheMap(segmentCacheEntry, size)
       }
     )
     const serverData = await (createFromNextReadableStream(
@@ -1692,8 +1528,16 @@ export async function fetchSegmentPrefetchesUsingDynamicRequest(
   dynamicRequestTree: FlightRouterState,
   spawnedEntries: Map<SegmentCacheKey, PendingSegmentCacheEntry>
 ): Promise<PrefetchSubtaskResult<null> | null> {
-  const url = new URL(route.canonicalUrl, task.key.href)
-  const nextUrl = task.key.nextUrl
+  const key = task.key
+  const url = new URL(route.canonicalUrl, location.origin)
+  const nextUrl = key.nextUrl
+
+  if (spawnedEntries.size === 1 && spawnedEntries.has(HEAD_CACHE_KEY)) {
+    // The only thing pending is the head. Instruct the server to
+    // skip over everything else.
+    dynamicRequestTree = MetadataOnlyRequestTree
+  }
+
   const headers: RequestHeaders = {
     [RSC_HEADER]: '1',
     [NEXT_ROUTER_STATE_TREE_HEADER]: encodeURIComponent(
@@ -1763,7 +1607,7 @@ export async function fetchSegmentPrefetchesUsingDynamicRequest(
         }
         const averageSize = totalBytesReceivedSoFar / fulfilledEntries.length
         for (const entry of fulfilledEntries) {
-          segmentCacheLru.updateSize(entry, averageSize)
+          setSizeInCacheMap(entry, averageSize)
         }
       }
     )
@@ -1855,21 +1699,14 @@ function writeDynamicTreeResponseIntoCache(
   const isResponsePartial =
     response.headers.get(NEXT_DID_POSTPONE_HEADER) === '1'
 
-  // Since this is a dynamic response, we must conservatively assume that the
-  // head responded with dynamic data.
-  const isHeadDynamic = true
-
   const fulfilledEntry = fulfillRouteCacheEntry(
     entry,
     convertRootFlightRouterStateToRouteTree(flightRouterState),
-    flightData.head,
-    flightData.isHeadPartial,
     now + staleTimeMs,
     couldBeIntercepted,
     canonicalUrl,
     renderedSearch,
-    routeIsPPREnabled,
-    isHeadDynamic
+    routeIsPPREnabled
   )
 
   // If the server sent segment data as part of the response, we should write
@@ -1992,24 +1829,19 @@ function writeDynamicRenderResponseIntoCache(
       )
     }
 
-    // During a dynamic request, the server sends back new head data for the
-    // page. Overwrite the existing head with the new one. Note that we're
-    // intentionally not taking into account whether the existing head is
-    // already complete, even though the incoming head might not have finished
-    // streaming in yet. This is to prioritize consistency of the head with
-    // the segment data (though it's still not a guarantee, since some of the
-    // segment data may be reused from a previous request).
-    route.head = flightData.head
-    route.isHeadPartial = flightData.isHeadPartial
-    route.TODO_isHeadDynamic = true
-
-    // TODO: Currently the stale time of the route tree represents the
-    // stale time of both the route tree *and* all the segment data. So we
-    // can't just overwrite this field; we have to use whichever value is
-    // lower. In the future, though, the plan is to track segment lifetimes
-    // separately from the route tree lifetime.
-    if (staleAt < route.staleAt) {
-      route.staleAt = staleAt
+    const head = flightData.head
+    if (head !== null) {
+      fulfillEntrySpawnedByRuntimePrefetch(
+        now,
+        fetchStrategy,
+        route,
+        head,
+        null,
+        flightData.isHeadPartial,
+        staleAt,
+        HEAD_CACHE_KEY,
+        spawnedEntries
+      )
     }
   }
   // Any entry that's still pending was intentionally not rendered by the
@@ -2048,15 +1880,74 @@ function writeSeedDataIntoCache(
     PendingSegmentCacheEntry
   > | null
 ) {
-  // This function is used to write the result of a dynamic server request
-  // (CacheNodeSeedData) into the prefetch cache. It's used in cases where we
-  // want to treat a dynamic response as if it were static. The two examples
-  // where this happens are <Link prefetch={true}> (which implicitly opts
-  // dynamic data into being static) and when prefetching a PPR-disabled route
+  // This function is used to write the result of a runtime server request
+  // (CacheNodeSeedData) into the prefetch cache.
   const rsc = seedData[1]
   const loading = seedData[3]
   const isPartial = rsc === null || isResponsePartial
+  fulfillEntrySpawnedByRuntimePrefetch(
+    now,
+    fetchStrategy,
+    route,
+    rsc,
+    loading,
+    isPartial,
+    staleAt,
+    cacheKey,
+    entriesOwnedByCurrentTask
+  )
+  // Recursively write the child data into the cache.
+  const seedDataChildren = seedData[2]
+  if (seedDataChildren !== null) {
+    for (const parallelRouteKey in seedDataChildren) {
+      const childSeedData = seedDataChildren[parallelRouteKey]
+      if (childSeedData !== null) {
+        const childSegment = childSeedData[0]
+        const childRequestKeyPart = createSegmentRequestKeyPart(childSegment)
+        const childRequestKey = appendSegmentRequestKeyPart(
+          requestKey,
+          parallelRouteKey,
+          childRequestKeyPart
+        )
+        const childCacheKey = appendSegmentCacheKeyPart(
+          cacheKey,
+          parallelRouteKey,
+          createSegmentCacheKeyPart(childRequestKeyPart, childSegment)
+        )
+        writeSeedDataIntoCache(
+          now,
+          task,
+          fetchStrategy,
+          route,
+          staleAt,
+          childSeedData,
+          isResponsePartial,
+          childCacheKey,
+          childRequestKey,
+          entriesOwnedByCurrentTask
+        )
+      }
+    }
+  }
+}
 
+function fulfillEntrySpawnedByRuntimePrefetch(
+  now: number,
+  fetchStrategy:
+    | FetchStrategy.LoadingBoundary
+    | FetchStrategy.PPRRuntime
+    | FetchStrategy.Full,
+  route: FulfilledRouteCacheEntry,
+  rsc: React.ReactNode,
+  loading: LoadingModuleData | Promise<LoadingModuleData>,
+  isPartial: boolean,
+  staleAt: number,
+  cacheKey: SegmentCacheKey,
+  entriesOwnedByCurrentTask: Map<
+    SegmentCacheKey,
+    PendingSegmentCacheEntry
+  > | null
+) {
   // We should only write into cache entries that are owned by us. Or create
   // a new one and write into that. We must never write over an entry that was
   // created by a different task, because that causes data races.
@@ -2099,42 +1990,13 @@ function writeSeedDataIntoCache(
       )
       upsertSegmentEntry(
         now,
-        getSegmentKeypath(fetchStrategy, route, cacheKey),
-        newEntry
-      )
-    }
-  }
-  // Recursively write the child data into the cache.
-  const seedDataChildren = seedData[2]
-  if (seedDataChildren !== null) {
-    for (const parallelRouteKey in seedDataChildren) {
-      const childSeedData = seedDataChildren[parallelRouteKey]
-      if (childSeedData !== null) {
-        const childSegment = childSeedData[0]
-        const childRequestKeyPart = createSegmentRequestKeyPart(childSegment)
-        const childRequestKey = appendSegmentRequestKeyPart(
-          requestKey,
-          parallelRouteKey,
-          childRequestKeyPart
-        )
-        const childCacheKey = appendSegmentCacheKeyPart(
-          cacheKey,
-          parallelRouteKey,
-          createSegmentCacheKeyPart(childRequestKeyPart, childSegment)
-        )
-        writeSeedDataIntoCache(
-          now,
-          task,
+        getGenericSegmentKeypathFromFetchStrategy(
           fetchStrategy,
           route,
-          staleAt,
-          childSeedData,
-          isResponsePartial,
-          childCacheKey,
-          childRequestKey,
-          entriesOwnedByCurrentTask
-        )
-      }
+          cacheKey
+        ),
+        newEntry
+      )
     }
   }
 }

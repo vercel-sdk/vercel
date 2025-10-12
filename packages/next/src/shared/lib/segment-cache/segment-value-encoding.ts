@@ -12,6 +12,9 @@ export type SegmentCacheKey = Opaque<'SegmentCacheKey', string>
 export const ROOT_SEGMENT_REQUEST_KEY = '' as SegmentRequestKey
 export const ROOT_SEGMENT_CACHE_KEY = '' as SegmentCacheKey
 
+export const HEAD_REQUEST_KEY = '/_head' as SegmentRequestKey
+export const HEAD_CACHE_KEY = '/_head' as SegmentCacheKey
+
 export function createSegmentRequestKeyPart(
   segment: FlightRouterStateSegment
 ): SegmentRequestKeyPart {
