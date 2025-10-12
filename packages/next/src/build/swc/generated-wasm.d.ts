@@ -2,7 +2,7 @@
 // You can regenerate this file by running `pnpm swc-build-wasm` in the root of the repo.
 
 /* tslint:disable */
-/* eslint-disable */
+
 export function mdxCompileSync(value: string, opts: any): any
 export function mdxCompile(value: string, opts: any): Promise<any>
 export function minifySync(s: string, opts: any): any
