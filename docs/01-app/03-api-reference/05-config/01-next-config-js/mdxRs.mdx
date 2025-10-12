@@ -6,16 +6,34 @@ version: experimental.
 
 For experimental use with `@next/mdx`. Compiles MDX files using the new Rust compiler.
 
-```js filename="next.config.js"
+```js filename="next.config.js" switcher
 const withMDX = require('@next/mdx')()
 
 /** @type {import('next').NextConfig} */
 const nextConfig = {
-  pageExtensions: ['ts', 'tsx', 'mdx'],
+  pageExtensions: ['js', 'jsx', 'md', 'mdx', 'ts', 'tsx'],
   experimental: {
     mdxRs: true,
   },
 }
 
 module.exports = withMDX(nextConfig)
+```
+
+```ts filename="next.config.ts" switcher
+import type { NextConfig } from "next";
+import createMDX from "@next/mdx";
+
+const nextConfig: NextConfig = {
+  pageExtensions: ['js', 'jsx', 'md', 'mdx', 'ts', 'tsx'],
+  experimental: {
+    mdxRs: true,
+  },
+};
+
+const withMDX = createMDX({
+  // mdx plugins
+});
+
+export default withMDX(nextConfig);
 ```
